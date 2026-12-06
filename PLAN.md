@@ -1,7 +1,7 @@
-# tMCP — Implementation Plan
+# ztMCP — Implementation Plan
 
-## 1. Repository & Crate Layout (`zero-node-ru/tmcp`)
-We package `tMCP` as a clean, idiomatic Rust binary + library workspace so developers can build and run Tier 1 immediately (`cargo build --release`), while keeping clean module boundaries for Tier 2 (Obscura & Basalt/Strata IPC).
+## 1. Repository & Crate Layout (`zero-node-ru/ztmcp`)
+We package `ztMCP` as a clean, idiomatic Rust binary + library workspace so developers can build and run Tier 1 immediately (`cargo build --release`), while keeping clean module boundaries for Tier 2 (Obscura & Basalt/Strata IPC).
 
 ```text
 tmcp/
@@ -28,6 +28,6 @@ During code audit of the raw draft in `notes.md`, three small assembly issues we
 3. **Clean Separation of Concerns:** Split the monolithic draft `main.rs` into modular files (`protocol.rs`, `guard.rs`, `worker.rs`, `tools/`) so contributors can work on individual tools or Tier 2 hooks without merge conflicts.
 
 ## 3. Phased Execution Strategy
-- **Phase A (v0.1.0 — Public MVP & Showcase):** Assemble clean compiling Rust code for Tier 1 (`tmcp` CLI + `--mcp-server` stdio bridge), write a high-impact `README.md` with token-savings math, and publish `zero-node-ru/tmcp`.
+- **Phase A (v0.1.0 — Public MVP & Showcase):** Assemble clean compiling Rust code for Tier 1 (`tmcp` CLI + `--mcp-server` stdio bridge), write a high-impact `README.md` with token-savings math, and publish `zero-node-ru/ztmcp`.
 - **Phase B (v0.2.0 — Obscura Embedded RAG):** Add `obscura` core crates (`browser`, `dom`, `net`, `js`) behind a Cargo feature flag (`--features web-rag`) with `tokio::sync::mpsc` streaming and local `bge-m3` SIMD/BM25 filtering.
 - **Phase C (v0.3.0 — Tier 2 Zero-Text Bridge):** Implement `rkyv` zero-copy command structs and C++ FFI/shared-memory ring-buffer bindings for Basalt/Strata (`<|tool_open|>` / `<|tool_close|>` KV-cache & DeltaNet state rollback).

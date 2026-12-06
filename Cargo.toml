@@ -1,10 +1,10 @@
 [package]
-name = "tmcp"
+name = "ztmcp"
 version = "0.1.0"
 edition = "2021"
 description = "Token-Efficient Model Context Protocol: 75-97% token reduction & Zero-Text token-level bridge for LLM agents"
 license = "MIT"
-repository = "https://github.com/zero-node-ru/tmcp"
+repository = "https://github.com/zero-node-ru/ztmcp"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

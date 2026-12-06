@@ -1,4 +1,4 @@
-# tMCP — Actionable Task Checklist
+# ztMCP — Actionable Task Checklist
 
 ## Milestone 1: Tier 1 Core MVP (`v0.1.0` — Compiling Release & Public Showcase)
 - [x] Finalize two-tier architecture specification (`SPEC.md`)
@@ -9,7 +9,7 @@
 - [ ] Implement 4-layer `LoopGuard` & `>2KB` `.tmcp_tmp/` spill-to-disk guard in `src/guard.rs`
 - [ ] Wire dual entrypoint (`tmcp "prompt"` CLI agent + `tmcp --mcp-server` stdio bridge) in `src/main.rs`
 - [ ] Verify clean release build (`cargo build --release`)
-- [ ] Publish public repository `zero-node-ru/tmcp` with benchmark-driven `README.md`
+- [ ] Publish public repository `zero-node-ru/ztmcp` with benchmark-driven `README.md`
 
 ## Milestone 2: Embedded Headless Browser & Streaming RAG (`v0.2.0` — Obscura)
 - [ ] Strip `obscura-cli` and `obscura-cdp`; link `browser`, `dom`, `net`, `js` crates under `--features web-rag`

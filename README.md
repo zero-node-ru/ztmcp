@@ -1,4 +1,4 @@
-# tMCP — Token-Efficient Model Context Protocol
+# ztMCP — Token-Efficient Model Context Protocol
 
 > **Status: Early Experimental PoC & Architecture RFC (`v0.1.0`)**  
 > This repository presents a working Tier 1 Rust prototype and the full Tier 2 (Zero-Text / Token-Level) technical specification. Core daemon features and engine hooks are actively evolving — feedback, benchmarks, and PRs are welcome!
@@ -6,13 +6,13 @@
 
 **75–97% token reduction for LLM agents & a Zero-Text (`u32` token-level) native bridge for local inference engines.**
 
-Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON Schemas into the prompt on every turn and pollutes the context window with raw tool dumps. **tMCP** replaces static JSON bloat with compact Rust-like signatures, lazy domain loading, built-in loop/overflow guards, and a roadmap to direct token-level IPC.
+Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON Schemas into the prompt on every turn and pollutes the context window with raw tool dumps. **ztMCP** replaces static JSON bloat with compact Rust-like signatures, lazy domain loading, built-in loop/overflow guards, and a roadmap to direct token-level IPC.
 
 ---
 
-## Why tMCP?
+## Why ztMCP?
 
-| Metric | Standard MCP (JSON Schema) | tMCP Tier 1 (Signature Wire) | tMCP Tier 2 (Zero-Text / Native) |
+| Metric | Standard MCP (JSON Schema) | ztMCP Tier 1 (Signature Wire) | ztMCP Tier 2 (Zero-Text / Native) |
 | :--- | :---: | :---: | :---: |
 | **Static Prompt Overhead** | 3,000 – 15,000+ tokens | **~260 tokens** (-90%) | **~40 tokens** (4 category spoilers) |
 | **Wire Format** | Verbose JSON objects | `<CMD>fn { arg: val }</CMD>` | Raw `u32` token IDs + `rkyv` shm |

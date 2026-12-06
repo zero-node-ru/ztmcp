@@ -1,4 +1,4 @@
-# # tMCP (Token-Efficient Model Context Protocol) — Technical Specification
+# # ztMCP (Token-Efficient Model Context Protocol) — Technical Specification
 
 **Version:** 0.1.0-draft  
 **Status:** Architecture & Core Rust MVP Ready  
@@ -13,7 +13,7 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 2. **Runtime JSON Overhead:** Verbose JSON wrappers, repeated parameter descriptions, and unpruned tool outputs (e.g., raw HTML or massive database dumps) quickly exhaust context windows and degrade reasoning quality.
 3. **Text-Layer Bottleneck in Local Inference:** In local LLM engines, forcing the model to generate UTF-8 text/JSON for internal tool calls, detokenizing it, parsing JSON, and re-tokenizing results wastes compute and pollutes the KV-cache with intermediate noise.
 
-**tMCP** solves this through a **Two-Tier Architecture**:
+**ztMCP** solves this through a **Two-Tier Architecture**:
 - **Tier 1 (Universal Wire Protocol & Rust Daemon):** A drop-in, ultra-compact Rust-signature & XML-tag protocol that reduces static prompt overhead by **75–90%** (~260 tokens) and works immediately with any cloud LLM (Claude, GPT, Gemini) or local runner (Ollama, vLLM, llama.cpp), as well as standard IDEs (Cursor, VS Code, Claude Desktop) via a single `--mcp-server` bridge.
 - **Tier 2 (Native Zero-Text / Token-Level Engine):** A direct C++/Rust FFI/IPC integration into local inference engines (such as **Basalt / Strata**) using raw `u32` token IDs, Zero-Copy shared memory (`rkyv`), **KV-Cache & Recurrent State-Snapshot Rollback**, and a streaming headless browser/RAG pipeline (**Obscura**).
 
@@ -57,7 +57,7 @@ Tier 2 eliminates UTF-8 text serialization, JSON parsing, and HTTP/stdio overhea
 
 ### 3.1. Inference Engine Hook (Basalt / Strata C++ Core)
 - **Interception Point:** Inside the C++ inference loop (`src/`), strictly **after** speculative decoding verification (MTP / DFlash 2 / DSpark) commits valid tokens, and **before** UTF-8 detokenization or `serve/` network layers.
-- **Zero-Copy IPC:** The C++ sampler pushes/reads raw `u32` token IDs directly via a lock-free **Shared Memory Ring-Buffer** (`mmap` / FFI) connected to the Rust tMCP daemon.
+- **Zero-Copy IPC:** The C++ sampler pushes/reads raw `u32` token IDs directly via a lock-free **Shared Memory Ring-Buffer** (`mmap` / FFI) connected to the Rust ztMCP daemon.
 
 ### 3.2. Special Control Tokens & "BIOS + Spoilers"
 - **Minimalist System Prompt:** Only 4 category spoiler headers exist in the initial context (`[WEB]`, `[FS]`, `[DB]`, `[SYS]`).
