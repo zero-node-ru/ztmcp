@@ -3,13 +3,13 @@
 ## Milestone 1: Tier 1 Core MVP (`v0.1.0` — Compiling Release & Public Showcase)
 - [x] Finalize two-tier architecture specification (`SPEC.md`)
 - [x] Define modular crate layout (`PLAN.md`)
-- [ ] Initialize `Cargo.toml` with lean dependencies (`tokio`, `serde`, `serde_json`, `reqwest`, `uuid`)
-- [ ] Fix prompt tag framing (`<CMD>`, `<REP>`, `<DONE>`) in `src/protocol.rs`
-- [ ] Fix `Send + Sync` error bounds across async worker tasks in `src/worker.rs`
-- [ ] Implement 4-layer `LoopGuard` & `>2KB` `.tmcp_tmp/` spill-to-disk guard in `src/guard.rs`
-- [ ] Wire dual entrypoint (`tmcp "prompt"` CLI agent + `tmcp --mcp-server` stdio bridge) in `src/main.rs`
-- [ ] Verify clean release build (`cargo build --release`)
-- [ ] Publish public repository `zero-node-ru/ztmcp` with benchmark-driven `README.md`
+- [x] Initialize `Cargo.toml` with lean dependencies (`tokio`, `serde`, `serde_json`, `reqwest`, `uuid`)
+- [x] Fix prompt tag framing (`<CMD>`, `<REP>`, `<DONE>`) in `src/protocol.rs`
+- [x] Fix `Send + Sync` error bounds across async worker tasks in `src/worker.rs`
+- [x] Implement 4-layer `LoopGuard` & `>2KB` `.tmcp_tmp/` spill-to-disk guard in `src/guard.rs`
+- [x] Wire dual entrypoint (`tmcp "prompt"` CLI agent + `tmcp --mcp-server` stdio bridge) in `src/main.rs`
+- [x] Verify clean release build (`cargo build --release`)
+- [x] Publish public repository `zero-node-ru/ztmcp` with benchmark-driven `README.md`
 
 ## Milestone 2: Embedded Headless Browser & Streaming RAG (`v0.2.0` — Obscura)
 - [ ] Strip `obscura-cli` and `obscura-cdp`; link `browser`, `dom`, `net`, `js` crates under `--features web-rag`
