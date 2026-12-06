@@ -1,5 +1,9 @@
 # tMCP — Token-Efficient Model Context Protocol
 
+> **Status: Early Experimental PoC & Architecture RFC (`v0.1.0`)**  
+> This repository presents a working Tier 1 Rust prototype and the full Tier 2 (Zero-Text / Token-Level) technical specification. Core daemon features and engine hooks are actively evolving — feedback, benchmarks, and PRs are welcome!
+
+
 **75–97% token reduction for LLM agents & a Zero-Text (`u32` token-level) native bridge for local inference engines.**
 
 Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON Schemas into the prompt on every turn and pollutes the context window with raw tool dumps. **tMCP** replaces static JSON bloat with compact Rust-like signatures, lazy domain loading, built-in loop/overflow guards, and a roadmap to direct token-level IPC.
