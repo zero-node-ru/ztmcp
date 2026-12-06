@@ -1,0 +1,14 @@
+[package]
+name = "tmcp"
+version = "0.1.0"
+edition = "2021"
+description = "Token-Efficient Model Context Protocol: 75-97% token reduction & Zero-Text token-level bridge for LLM agents"
+license = "MIT"
+repository = "https://github.com/zero-node-ru/tmcp"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
