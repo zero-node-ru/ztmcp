@@ -65,6 +65,12 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             let st = Command::new("pg_dump").arg(&url).arg("-f").arg(&out_file).status().map_err(|e| e.to_string())?;
             if st.success() { format!("Exported to {}", out_file) } else { return Err("pg_dump failed".into()); }
         }
+        #[cfg(feature = "web-rag")]
+        "web_fetch" => {
+            let url = extract_field(args_str, "url").ok_or("Missing field: url")?;
+            let query = extract_field(args_str, "query").unwrap_or_default();
+            crate::rag::fetch_and_filter(&url, &query)?
+        }
         _ => return Err(format!("Unknown command: {}", name)),
     };
 

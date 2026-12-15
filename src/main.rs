@@ -1,5 +1,7 @@
 mod guard;
 mod protocol;
+#[cfg(feature = "web-rag")]
+mod rag;
 mod tools;
 mod worker;
 
