@@ -1,7 +1,6 @@
 use super::dom::{parse_html, TextBlock};
 use super::js::{extract_embedded_data_from_arena, EmbeddedData};
 use super::net::{HttpClient, NetConfig};
-use crate::rag::fetch::block_on;
 use crate::rag::pipeline::{
     build_index_from_stream, HashingEmbedder, RagIndex, RankedChunk, StreamConfig,
 };
@@ -14,6 +13,7 @@ pub struct BrowserSession {
     client: HttpClient,
     cookies: BTreeMap<String, String>,
     history: Vec<String>,
+    embedder: Arc<dyn ChunkEmbedder>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,10 +71,24 @@ impl BrowserSession {
     }
 
     pub fn with_config(cfg: NetConfig) -> Result<Self, String> {
+        Self::with_config_and_embedder(cfg, Arc::new(HashingEmbedder::default()))
+    }
+
+    /// Inject a custom embedder (for example a lazy-loaded `bge-m3`) without
+    /// touching the browser/filtering logic.
+    pub fn with_embedder(embedder: Arc<dyn ChunkEmbedder>) -> Result<Self, String> {
+        Self::with_config_and_embedder(NetConfig::default(), embedder)
+    }
+
+    pub fn with_config_and_embedder(
+        cfg: NetConfig,
+        embedder: Arc<dyn ChunkEmbedder>,
+    ) -> Result<Self, String> {
         Ok(Self {
             client: HttpClient::new(cfg)?,
             cookies: BTreeMap::new(),
             history: Vec::new(),
+            embedder,
         })
     }
 
@@ -176,7 +190,7 @@ impl BrowserSession {
         top_k: usize,
     ) -> Result<String, String> {
         let page = self.fetch_page(url).await?;
-        filter_page(&page, query, top_k).await
+        filter_page_with_embedder(&page, query, top_k, self.embedder.clone()).await
     }
 }
 
@@ -196,6 +210,21 @@ pub async fn filter_page(
     query: &str,
     top_k: usize,
 ) -> Result<String, String> {
+    filter_page_with_embedder(
+        page,
+        query,
+        top_k,
+        Arc::new(HashingEmbedder::default()),
+    )
+    .await
+}
+
+pub async fn filter_page_with_embedder(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<String, String> {
     let items = page.stream_items();
     let item_count = items.len();
     if items.is_empty() {
@@ -212,7 +241,6 @@ pub async fn filter_page(
     });
 
     let extractor: Arc<dyn ArenaTextExtractor> = Arc::new(PassthroughTextExtractor);
-    let embedder: Arc<dyn ChunkEmbedder> = Arc::new(HashingEmbedder::default());
     let index = build_index_from_stream(extractor, embedder.clone(), rx, StreamConfig::default())
         .await?;
     if index.is_empty() {
@@ -280,6 +308,37 @@ fn format_results(
     out
 }
 
+fn block_on<F>(fut: F) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+            } else {
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("failed to build tokio runtime");
+                    rt.block_on(fut)
+                })
+                .join()
+                .map_err(|_| "web_fetch worker thread panicked".to_string())
+            }
+        }
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(rt.block_on(fut))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +389,35 @@ mod tests {
         assert!(!answer.contains("cheap shoes"));
         assert!(!answer.contains("Copyright"));
         assert!(!answer.contains("display: none"));
+    }
+
+    #[tokio::test]
+    async fn browser_session_accepts_custom_embedder() {
+        let embedder: Arc<dyn ChunkEmbedder> = Arc::new(HashingEmbedder::new(32));
+        let session = BrowserSession::with_embedder(embedder).unwrap();
+        let page = parsed_from_html(
+            "https://example.test/custom",
+            "<html><body><h1>Custom Embedder</h1><p>Rust sensor pipeline works with injected embedding model.</p></body></html>",
+        );
+        let answer = filter_page_with_embedder(
+            &page,
+            "custom embedder",
+            1,
+            session.embedder.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(answer.contains("Custom Embedder"));
+
+        let second = filter_page_with_embedder(
+            &page,
+            "injected embedding model",
+            1,
+            session.embedder.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(second.contains("injected embedding model"));
     }
 
     #[tokio::test]

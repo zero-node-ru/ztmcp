@@ -6,6 +6,8 @@ mod protocol;
 mod rag;
 mod tools;
 mod worker;
+#[cfg(feature = "zero-text")]
+mod zero_text;
 
 use guard::LoopGuard;
 use protocol::{build_bios_prompt, format_reply, parse_model_output, ModelAction};

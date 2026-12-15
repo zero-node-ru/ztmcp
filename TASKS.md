@@ -18,6 +18,9 @@
 - [x] Implement hybrid SIMD dot-product + BM25 RRF chunk filtering in RAM
 
 ## Milestone 3: Native Zero-Text / Token-Level Engine (`v0.3.0` — Basalt / Strata)
+- [x] Add `zero-text` feature scaffold: control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` and spoilers `[WEB]`, `[FS]`, `[DB]`, `[SYS]`
+- [x] Add pure-Rust lock-free `SharedRingBuffer` (`head`/`tail` atomics, MPMC, cache-line padded) for raw `u32` token streams
+- [x] Add `KvRollbackPoint` + speculative-decoding interception state machine (pause/exec/rollback+inject) with unit tests
 - [ ] Define `rkyv` zero-copy binary command schemas for `u32` token streams
 - [ ] Implement lock-free Shared Memory Ring-Buffer (`mmap`) IPC daemon interface
 - [ ] Add C++ inference hook (`<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>`) post-drafter verification

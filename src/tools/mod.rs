@@ -53,7 +53,9 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             "db" => "DB: pg_dump { url: String, out_file: String }".to_string(),
             "web" => "Web: web_fetch { url: String, query: String }".to_string(),
             "git" => "Git: run_cmd { cmd: \"git status -s\" }".to_string(),
-            other => format!("Unknown category '{}'. Available: db, web, git", other),
+            "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
+            "net" => "NET: web_fetch { url: String, query: String }".to_string(),
+            other => format!("Unknown category '{}'. Available: db, web, git, sys, net", other),
         },
         "load_skill" => {
             let skill = extract_field(args_str, "name").unwrap_or_default();

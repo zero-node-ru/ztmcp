@@ -16,3 +16,4 @@ uuid = { version = "=1.11.0", features = ["v4"] }
 [features]
 default = []
 web-rag = []
+zero-text = []

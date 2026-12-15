@@ -10,13 +10,11 @@
 
 pub mod bm25;
 pub mod chunker;
-pub mod fetch;
 pub mod pipeline;
 pub mod rrf;
 
 pub use bm25::{tokenize, Bm25Index};
 pub use chunker::{chunk_text, ChunkConfig};
-pub use fetch::{fetch_and_filter, SimpleHtmlExtractor};
 pub use pipeline::{
     build_index_from_stream, cosine_similarity, HashingEmbedder, RagChunk, RagIndex,
     RankedChunk, StreamConfig,
