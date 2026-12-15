@@ -349,6 +349,11 @@ impl DomArena {
         if is_noise_tag(tag) {
             return true;
         }
+        // Theme/layout classes on structural wrappers must not hide the whole
+        // page. mdBook, for example, puts `sidebar-visible` on <html>.
+        if matches!(tag, "html" | "body" | "main" | "article") {
+            return false;
+        }
         for (key, value) in &node.attrs {
             if key.eq_ignore_ascii_case("class") || key.eq_ignore_ascii_case("id") {
                 if looks_like_ad_block(value) {
@@ -813,6 +818,30 @@ mod tests {
         assert!(!joined.contains("advertisement"));
         assert!(!joined.contains("Sponsored noise"));
         assert!(!joined.contains("color: red"));
+    }
+
+    #[test]
+    fn keeps_main_content_when_root_html_has_theme_layout_classes() {
+        // mdBook marks <html> with classes like `light sidebar-visible`; that
+        // must not be mistaken for an ad/sidebar block and must not hide <main>.
+        let html = r#"
+        <html lang="en" class="light sidebar-visible">
+          <body>
+            <div id="mdbook-sidebar" class="sidebar">Menu noise</div>
+            <div id="mdbook-content" class="content">
+              <main>
+                <h2>What Is Ownership?</h2>
+                <p>Ownership is a set of rules that govern how Rust manages memory.</p>
+              </main>
+            </div>
+          </body>
+        </html>
+        "#;
+        let blocks = parse_html(html).extract_blocks();
+        let joined = blocks.iter().map(TextBlock::render).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("## What Is Ownership?"));
+        assert!(joined.contains("Ownership is a set of rules"));
+        assert!(!joined.contains("Menu noise"));
     }
 
     #[test]
