@@ -1,4 +1,6 @@
 mod guard;
+#[cfg(feature = "web-rag")]
+mod obscura;
 mod protocol;
 #[cfg(feature = "web-rag")]
 mod rag;

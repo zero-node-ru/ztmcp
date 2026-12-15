@@ -12,10 +12,10 @@
 - [x] Publish public repository `zero-node-ru/ztmcp` with benchmark-driven `README.md`
 
 ## Milestone 2: Embedded Headless Browser & Streaming RAG (`v0.2.0` — Obscura)
-- [ ] Strip `obscura-cli` and `obscura-cdp`; link `browser`, `dom`, `net`, `js` crates under `--features web-rag`
-- [ ] Implement Zero-Copy DOM arena text extractor streaming over `tokio::sync::mpsc`
+- [x] Strip `obscura-cli` and `obscura-cdp`; link `browser`, `dom`, `net`, `js` crates under `--features web-rag`
+- [x] Implement Zero-Copy DOM arena text extractor streaming over `tokio::sync::mpsc`
 - [ ] Add lazy-loaded `bge-m3` micro-batch embedder (ONNX / Candle)
-- [ ] Implement hybrid SIMD dot-product + BM25 RRF chunk filtering in RAM
+- [x] Implement hybrid SIMD dot-product + BM25 RRF chunk filtering in RAM
 
 ## Milestone 3: Native Zero-Text / Token-Level Engine (`v0.3.0` — Basalt / Strata)
 - [ ] Define `rkyv` zero-copy binary command schemas for `u32` token streams

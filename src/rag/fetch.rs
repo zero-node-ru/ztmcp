@@ -169,7 +169,7 @@ fn format_web_results(
     out
 }
 
-fn block_on<F>(fut: F) -> Result<F::Output, String>
+pub(crate) fn block_on<F>(fut: F) -> Result<F::Output, String>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,

@@ -1,0 +1,842 @@
+use crate::rag::ArenaTextExtractor;
+
+/// Kinds of nodes stored in the in-memory DOM arena.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeKind {
+    Document,
+    Element,
+    Text,
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub kind: NodeKind,
+    pub tag: Option<String>,
+    pub attrs: Vec<(String, String)>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockKind {
+    Heading(u8),
+    Paragraph,
+    ListItem,
+    Quote,
+    Code,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBlock {
+    pub kind: BlockKind,
+    pub text: String,
+}
+
+impl TextBlock {
+    pub fn render(&self) -> String {
+        match self.kind {
+            BlockKind::Heading(level) => {
+                format!("{} {}", "#".repeat(level.clamp(1, 6) as usize), self.text)
+            }
+            BlockKind::Paragraph => self.text.clone(),
+            BlockKind::ListItem => format!("- {}", self.text),
+            BlockKind::Quote => format!("> {}", self.text),
+            BlockKind::Code => format!("```\n{}\n```", self.text),
+        }
+    }
+}
+
+/// Pure-Rust DOM arena: compact node tree built without external parser crates.
+#[derive(Debug, Clone)]
+pub struct DomArena {
+    nodes: Vec<Node>,
+}
+
+impl Default for DomArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DomArena {
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![Node {
+                parent: None,
+                children: Vec::new(),
+                kind: NodeKind::Document,
+                tag: None,
+                attrs: Vec::new(),
+                text: None,
+            }],
+        }
+    }
+
+    pub fn root(&self) -> usize {
+        0
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub fn node(&self, id: usize) -> &Node {
+        &self.nodes[id]
+    }
+
+    pub fn attr(&self, id: usize, key: &str) -> Option<&str> {
+        self.nodes[id]
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn push_element(&mut self, parent: usize, tag: &str, attrs: Vec<(String, String)>) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            parent: Some(parent),
+            children: Vec::new(),
+            kind: NodeKind::Element,
+            tag: Some(tag.to_ascii_lowercase()),
+            attrs,
+            text: None,
+        });
+        self.nodes[parent].children.push(id);
+        id
+    }
+
+    fn push_text(&mut self, parent: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // Merge adjacent text nodes to keep the arena compact.
+        if let Some(&last) = self.nodes[parent].children.last() {
+            if self.nodes[last].kind == NodeKind::Text {
+                if let Some(existing) = self.nodes[last].text.as_mut() {
+                    existing.push_str(text);
+                    return;
+                }
+            }
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            parent: Some(parent),
+            children: Vec::new(),
+            kind: NodeKind::Text,
+            tag: None,
+            attrs: Vec::new(),
+            text: Some(text.to_string()),
+        });
+        self.nodes[parent].children.push(id);
+    }
+
+    pub fn find_elements_by_tag(&self, tag: &str) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.kind == NodeKind::Element
+                    && node
+                        .tag
+                        .as_deref()
+                        .map(|t| t.eq_ignore_ascii_case(tag))
+                        .unwrap_or(false)
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Raw text content (no whitespace normalization or entity decoding).
+    pub fn raw_text_content(&self, id: usize) -> String {
+        let mut out = String::new();
+        self.raw_text_into(id, &mut out);
+        out
+    }
+
+    fn raw_text_into(&self, id: usize, out: &mut String) {
+        let node = &self.nodes[id];
+        if node.kind == NodeKind::Text {
+            if let Some(t) = &node.text {
+                out.push_str(t);
+            }
+            return;
+        }
+        for &child in &node.children {
+            self.raw_text_into(child, out);
+        }
+    }
+
+    /// Extract clean, noise-free text blocks with heading/link/list structure.
+    pub fn extract_blocks(&self) -> Vec<TextBlock> {
+        let mut out = Vec::new();
+        self.walk_node(self.root(), &mut out);
+        out
+    }
+
+    /// Extract rendered text blocks ready for the RAG chunker.
+    pub fn extract_text_blocks(&self) -> Vec<String> {
+        self.extract_blocks()
+            .into_iter()
+            .map(|b| b.render())
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    }
+
+    fn walk_node(&self, id: usize, out: &mut Vec<TextBlock>) {
+        let node = &self.nodes[id];
+        match node.kind {
+            NodeKind::Document => {
+                self.walk_children_as_container(id, BlockKind::Paragraph, out);
+            }
+            NodeKind::Text => {
+                let text = normalize_text(&decode_html_entities(node.text.as_deref().unwrap_or("")));
+                if !text.is_empty() {
+                    out.push(TextBlock { kind: BlockKind::Paragraph, text });
+                }
+            }
+            NodeKind::Element => {
+                if self.is_noise_element(id) {
+                    return;
+                }
+                let tag = node.tag.as_deref().unwrap_or("");
+                if is_heading(tag) {
+                    let text = self.inline_text(id, false);
+                    if !text.is_empty() {
+                        let level = tag[1..].parse::<u8>().unwrap_or(2).clamp(1, 6);
+                        out.push(TextBlock {
+                            kind: BlockKind::Heading(level),
+                            text,
+                        });
+                    }
+                    return;
+                }
+                if tag == "p" || tag == "figcaption" || tag == "summary" || tag == "dt" || tag == "dd" {
+                    let text = self.inline_text(id, true);
+                    if !text.is_empty() {
+                        out.push(TextBlock { kind: BlockKind::Paragraph, text });
+                    }
+                    return;
+                }
+                if tag == "pre" {
+                    let text = normalize_text(&decode_html_entities(&node_raw_text(self, id)));
+                    if !text.is_empty() {
+                        out.push(TextBlock { kind: BlockKind::Code, text });
+                    }
+                    return;
+                }
+
+                let run_kind = match tag {
+                    "li" => BlockKind::ListItem,
+                    "blockquote" => BlockKind::Quote,
+                    _ => BlockKind::Paragraph,
+                };
+                self.walk_children_as_container(id, run_kind, out);
+            }
+        }
+    }
+
+    fn walk_children_as_container(&self, id: usize, run_kind: BlockKind, out: &mut Vec<TextBlock>) {
+        let children = self.nodes[id].children.clone();
+        let mut pending = String::new();
+        for child in children {
+            if self.is_noise_node(child) {
+                continue;
+            }
+            if self.is_block_element(child) {
+                flush_pending(&mut pending, &run_kind, out);
+                self.walk_node(child, out);
+            } else {
+                let text = self.inline_text(child, false);
+                if !text.is_empty() {
+                    if !pending.is_empty() {
+                        pending.push(' ');
+                    }
+                    pending.push_str(&text);
+                }
+            }
+        }
+        flush_pending(&mut pending, &run_kind, out);
+    }
+
+    fn inline_text(&self, id: usize, skip_nested_lists: bool) -> String {
+        let mut raw = String::new();
+        self.inline_into(id, skip_nested_lists, &mut raw);
+        normalize_text(&raw)
+    }
+
+    fn inline_into(&self, id: usize, skip_nested_lists: bool, out: &mut String) {
+        let node = &self.nodes[id];
+        match node.kind {
+            NodeKind::Text => {
+                if let Some(text) = &node.text {
+                    out.push_str(&decode_html_entities(text));
+                    out.push(' ');
+                }
+            }
+            NodeKind::Document => {
+                for &child in &node.children {
+                    self.inline_into(child, skip_nested_lists, out);
+                }
+            }
+            NodeKind::Element => {
+                if self.is_noise_node(id) {
+                    return;
+                }
+                let tag = node.tag.as_deref().unwrap_or("");
+                if tag == "br" {
+                    out.push(' ');
+                    return;
+                }
+                if tag == "img" {
+                    if let Some(alt) = self.attr(id, "alt") {
+                        out.push_str(alt);
+                        out.push(' ');
+                    }
+                    return;
+                }
+                if skip_nested_lists && matches!(tag, "ul" | "ol" | "table") {
+                    return;
+                }
+                if tag == "a" {
+                    let mut inner = String::new();
+                    for &child in &node.children {
+                        self.inline_into(child, skip_nested_lists, &mut inner);
+                    }
+                    let label = normalize_text(&inner);
+                    let href = self
+                        .attr(id, "href")
+                        .map(|h| decode_html_entities(h.trim()))
+                        .filter(|h| !h.is_empty() && !h.to_ascii_lowercase().starts_with("javascript:"));
+                    if !label.is_empty() {
+                        out.push_str(&label);
+                        if let Some(href) = href {
+                            out.push_str(&format!(" ({})", href));
+                        }
+                        out.push(' ');
+                    } else if let Some(href) = href {
+                        out.push_str(&href);
+                        out.push(' ');
+                    }
+                    return;
+                }
+                for &child in &node.children {
+                    self.inline_into(child, skip_nested_lists, out);
+                }
+            }
+        }
+    }
+
+    fn is_block_element(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        if node.kind == NodeKind::Element {
+            let tag = node.tag.as_deref().unwrap_or("");
+            is_block_tag(tag) || is_noise_tag(tag)
+        } else {
+            false
+        }
+    }
+
+    fn is_noise_node(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        node.kind == NodeKind::Element && self.is_noise_element(id)
+    }
+
+    fn is_noise_element(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        let tag = node.tag.as_deref().unwrap_or("");
+        if is_noise_tag(tag) {
+            return true;
+        }
+        for (key, value) in &node.attrs {
+            if key.eq_ignore_ascii_case("class") || key.eq_ignore_ascii_case("id") {
+                if looks_like_ad_block(value) {
+                    return true;
+                }
+            }
+            if key.eq_ignore_ascii_case("role") {
+                let role = value.to_ascii_lowercase();
+                if matches!(role.as_str(), "navigation" | "contentinfo" | "banner") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn node_raw_text(arena: &DomArena, id: usize) -> String {
+    arena.raw_text_content(id)
+}
+
+fn flush_pending(pending: &mut String, kind: &BlockKind, out: &mut Vec<TextBlock>) {
+    let text = normalize_text(pending);
+    pending.clear();
+    if !text.is_empty() {
+        out.push(TextBlock {
+            kind: kind.clone(),
+            text,
+        });
+    }
+}
+
+fn is_heading(tag: &str) -> bool {
+    tag.len() == 2 && tag.starts_with('h') && tag.as_bytes()[1].is_ascii_digit()
+}
+
+fn is_noise_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "noscript"
+            | "template"
+            | "svg"
+            | "nav"
+            | "footer"
+            | "iframe"
+            | "canvas"
+            | "head"
+            | "meta"
+            | "link"
+            | "base"
+    )
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    is_heading(tag)
+        || matches!(
+            tag,
+            "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "body"
+                | "details"
+                | "div"
+                | "dl"
+                | "dt"
+                | "dd"
+                | "fieldset"
+                | "figcaption"
+                | "figure"
+                | "form"
+                | "header"
+                | "hr"
+                | "html"
+                | "li"
+                | "main"
+                | "nav"
+                | "ol"
+                | "p"
+                | "pre"
+                | "section"
+                | "summary"
+                | "table"
+                | "tbody"
+                | "thead"
+                | "tr"
+                | "td"
+                | "th"
+                | "ul"
+        )
+}
+
+fn looks_like_ad_block(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .any(|token| {
+            let t = token.to_ascii_lowercase();
+            matches!(
+                t.as_str(),
+                "ad" | "ads"
+                    | "advert"
+                    | "advertisement"
+                    | "adsbygoogle"
+                    | "sponsor"
+                    | "sponsored"
+                    | "promo"
+                    | "banner"
+                    | "sidebar"
+                    | "newsletter"
+                    | "cookie"
+                    | "social"
+                    | "share"
+            ) || t.starts_with("advert")
+        })
+}
+
+fn normalize_text(text: &str) -> String {
+    let mut collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for punct in [".", ",", ";", ":", "!", "?"] {
+        collapsed = collapsed.replace(&format!(" {}", punct), punct);
+    }
+    collapsed
+}
+
+pub fn decode_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            if entity.len() <= 10 {
+                if let Some(decoded) = decode_entity(entity) {
+                    out.push_str(&decoded);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    match entity {
+        "nbsp" => Some(" ".to_string()),
+        "amp" => Some("&".to_string()),
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" | "#39" => Some("'".to_string()),
+        "mdash" => Some("—".to_string()),
+        "ndash" => Some("–".to_string()),
+        "hellip" => Some("…".to_string()),
+        "copy" => Some("©".to_string()),
+        _ => {
+            if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Parse HTML into a compact arena. Script/style contents are preserved as text
+/// children of their elements for `js` extraction, but excluded from text blocks.
+pub fn parse_html(input: &str) -> DomArena {
+    let mut arena = DomArena::new();
+    let lower = input.to_ascii_lowercase();
+    let mut stack: Vec<usize> = vec![arena.root()];
+    let mut pos = 0usize;
+
+    while pos < input.len() {
+        let Some(rel_lt) = input[pos..].find('<') else {
+            let parent = *stack.last().unwrap();
+            arena.push_text(parent, &input[pos..]);
+            break;
+        };
+        let lt = pos + rel_lt;
+        if lt > pos {
+            let parent = *stack.last().unwrap();
+            arena.push_text(parent, &input[pos..lt]);
+        }
+
+        if input[lt..].starts_with("<!--") {
+            if let Some(end) = input[lt + 4..].find("-->") {
+                pos = lt + 4 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if input[lt..].starts_with("<!") || input[lt..].starts_with("<?") {
+            pos = find_byte(input, b'>', lt + 2)
+                .map(|i| i + 1)
+                .unwrap_or(input.len());
+            continue;
+        }
+
+        let Some(tag_end) = find_tag_end(input, lt + 1) else {
+            let parent = *stack.last().unwrap();
+            arena.push_text(parent, &input[lt..]);
+            break;
+        };
+        let inner = input[lt + 1..tag_end].trim();
+        let after_tag = tag_end + 1;
+
+        if let Some(close_rest) = inner.strip_prefix('/') {
+            let name = close_rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(|c: char| c == '>')
+                .to_ascii_lowercase();
+            if !name.is_empty() {
+                if let Some(idx) = stack.iter().rposition(|&id| {
+                    arena
+                        .nodes
+                        .get(id)
+                        .and_then(|n| n.tag.as_deref())
+                        .map(|t| t == name)
+                        .unwrap_or(false)
+                }) {
+                    stack.truncate(idx.max(1));
+                }
+            }
+            pos = after_tag;
+            continue;
+        }
+
+        let self_closing = inner.ends_with('/');
+        let cleaned = inner
+            .strip_suffix('/')
+            .unwrap_or(inner)
+            .trim_end();
+        let name_end = cleaned
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(cleaned.len());
+        let name = cleaned[..name_end].to_ascii_lowercase();
+        if name.is_empty() {
+            pos = after_tag;
+            continue;
+        }
+        let attrs_str = cleaned[name_end..].trim();
+        let attrs = parse_attrs(attrs_str);
+
+        let parent = *stack.last().unwrap();
+        let elem_id = arena.push_element(parent, &name, attrs);
+
+        if is_raw_text_tag(&name) {
+            let close_pattern = format!("</{}", name);
+            let close_start = lower[after_tag..]
+                .find(&close_pattern)
+                .map(|r| after_tag + r)
+                .unwrap_or(input.len());
+            if close_start > after_tag {
+                arena.push_text(elem_id, &input[after_tag..close_start]);
+            }
+            pos = if close_start < input.len() {
+                find_byte(input, b'>', close_start)
+                    .map(|i| i + 1)
+                    .unwrap_or(input.len())
+            } else {
+                input.len()
+            };
+            continue;
+        }
+
+        if !self_closing && !is_void_tag(&name) {
+            stack.push(elem_id);
+        }
+        pos = after_tag;
+    }
+
+    arena
+}
+
+fn find_byte(s: &str, byte: u8, start: usize) -> Option<usize> {
+    s.as_bytes()[start.min(s.len())..]
+        .iter()
+        .position(|b| *b == byte)
+        .map(|i| start + i)
+}
+
+fn find_tag_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_attrs(s: &str) -> Vec<(String, String)> {
+    let bytes = s.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = s[name_start..i].trim();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = s[val_start..i].to_string();
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                value = s[val_start..i].to_string();
+            }
+        }
+        if !name.is_empty() {
+            attrs.push((name.to_ascii_lowercase(), value));
+        }
+    }
+    attrs
+}
+
+fn is_raw_text_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style")
+}
+
+fn is_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// Adapter feeding Obscura's DOM arena blocks into the RAG pipeline trait.
+#[derive(Debug, Default, Clone)]
+pub struct ObscuraDomExtractor;
+
+impl ArenaTextExtractor for ObscuraDomExtractor {
+    fn extract_text(&self, raw: &str) -> Vec<String> {
+        parse_html(raw).extract_text_blocks()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_extracts_structured_complex_html() {
+        let html = r#"
+        <!doctype html>
+        <html>
+          <head>
+            <title>Ignored title</title>
+            <style>.hero { color: red; }</style>
+            <script>window.alert("tracking");</script>
+          </head>
+          <body>
+            <nav><a href="/menu">Menu link should vanish</a></nav>
+            <header><h1>Main Title &amp; Intro</h1></header>
+            <main>
+              <p>Useful paragraph with <a href="https://example.com/more">a link</a>.</p>
+              <div class="ad-banner">Buy now advertisement</div>
+              <div id="sponsored-block">Sponsored noise</div>
+              <h2>Details</h2>
+              <ul>
+                <li>First fact</li>
+                <li>Second fact <a href="/doc">docs</a></li>
+              </ul>
+              <svg><text>svg noise</text></svg>
+            </main>
+            <footer>Footer noise should vanish</footer>
+          </body>
+        </html>
+        "#;
+        let arena = parse_html(html);
+        let blocks = arena.extract_blocks();
+        let rendered: Vec<String> = blocks.iter().map(TextBlock::render).collect();
+        let joined = rendered.join("\n");
+
+        assert!(joined.contains("# Main Title & Intro"));
+        assert!(joined.contains("## Details"));
+        assert!(joined.contains("Useful paragraph with a link (https://example.com/more)."));
+        assert!(joined.contains("- First fact"));
+        assert!(joined.contains("- Second fact docs (/doc)"));
+        assert!(!joined.contains("tracking"));
+        assert!(!joined.contains("Menu link"));
+        assert!(!joined.contains("Footer noise"));
+        assert!(!joined.contains("svg noise"));
+        assert!(!joined.contains("advertisement"));
+        assert!(!joined.contains("Sponsored noise"));
+        assert!(!joined.contains("color: red"));
+    }
+
+    #[test]
+    fn handles_quoted_attributes_and_void_tags() {
+        let html = r#"<div data-note="a > b"><img alt="diagram"><p>After image</p></div>"#;
+        let arena = parse_html(html);
+        let text = arena.extract_text_blocks().join("\n");
+        assert!(text.contains("After image"));
+        assert!(text.contains("diagram"));
+        assert_eq!(arena.find_elements_by_tag("p").len(), 1);
+    }
+
+    #[test]
+    fn preserves_script_contents_in_arena_for_js_layer() {
+        let html = r#"<html><body><script type="application/json">{"a":1}</script><p>ok</p></body></html>"#;
+        let arena = parse_html(html);
+        let scripts = arena.find_elements_by_tag("script");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(arena.raw_text_content(scripts[0]).trim(), r#"{"a":1}"#);
+        assert_eq!(arena.extract_text_blocks(), vec!["ok".to_string()]);
+    }
+
+    #[test]
+    fn decodes_numeric_and_named_entities() {
+        assert_eq!(decode_html_entities("A &lt; B &#x41; &#66; &amp; C"), "A < B A B & C");
+    }
+}

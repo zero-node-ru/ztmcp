@@ -6,6 +6,7 @@
 //! - lazy `bge-m3` ONNX/Candle embedding behind `ChunkEmbedder`.
 //! - pure-Rust chunking, BM25, and RRF fused filtering in RAM.
 #![allow(unused_imports)]
+#![allow(dead_code)]
 
 pub mod bm25;
 pub mod chunker;

@@ -1,0 +1,14 @@
+//! Embedded lean headless browser core (Obscura) for Milestone 2.
+//! Compiled only with `--features web-rag`; no CLI and no CDP server.
+#![allow(dead_code)]
+#![allow(unused_imports)]
+
+pub mod browser;
+pub mod dom;
+pub mod js;
+pub mod net;
+
+pub use browser::{fetch_and_filter_blocking, BrowserSession, ParsedPage};
+pub use dom::{parse_html, DomArena, ObscuraDomExtractor, TextBlock};
+pub use js::{extract_embedded_data, EmbeddedData, EmbeddedKind};
+pub use net::{HttpClient, NetConfig};
