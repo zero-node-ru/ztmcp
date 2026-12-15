@@ -1,50 +1,111 @@
 # ztMCP — Token-Efficient Model Context Protocol
 
-> **Status: Early Experimental PoC & Architecture RFC (`v0.1.0`)**  
-> This repository presents a working Tier 1 Rust prototype and the full Tier 2 (Zero-Text / Token-Level) technical specification. Core daemon features and engine hooks are actively evolving — feedback, benchmarks, and PRs are welcome!
-
+> **Status: v0.2.0 (Obscura Embedded RAG) + v0.3.0 Zero-Text scaffold (Rust, MIT)**  
+> Single-binary Rust daemon with a compact Tier 1 wire protocol, an embedded lean headless browser/RAG pipeline behind `--features web-rag`, and a pure-Rust Tier 2 `zero-text` foundation (`SharedRingBuffer` + `KvRollbackPoint`) behind `--features zero-text`.
 
 **75–97% token reduction for LLM agents & a Zero-Text (`u32` token-level) native bridge for local inference engines.**
 
-Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON Schemas into the prompt on every turn and pollutes the context window with raw tool dumps. **ztMCP** replaces static JSON bloat with compact Rust-like signatures, lazy domain loading, built-in loop/overflow guards, and a roadmap to direct token-level IPC.
+Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON Schemas into the prompt on every turn and pollutes the context window with raw tool dumps. **ztMCP** replaces static JSON bloat with compact Rust-like signatures, lazy domain loading, built-in loop/overflow guards, in-RAM web filtering, and a token-level bridge scaffold for local inference engines.
 
 ---
 
-## Why ztMCP?
+## Three Implemented Levels
 
-| Metric | Standard MCP (JSON Schema) | ztMCP Tier 1 (Signature Wire) | ztMCP Tier 2 (Zero-Text / Native) |
-| :--- | :---: | :---: | :---: |
-| **Static Prompt Overhead** | 3,000 – 15,000+ tokens | **~260 tokens** (-90%) | **~40 tokens** (4 category spoilers) |
-| **Wire Format** | Verbose JSON objects | `<CMD>fn { arg: val }</CMD>` | Raw `u32` token IDs + `rkyv` shm |
-| **Large Output Handling** | Dumps raw text into context | **Auto-spill >2 KB to disk** + preview | In-RAM SIMD + BM25 RRF filtering |
-| **Context Pollution** | Permanent KV-cache bloat | Lazy `load_cat` / `load_skill` | **KV-cache & DeltaNet state rollback** |
-| **Compatibility** | MCP clients only | **Any LLM API + MCP `stdio` bridge** | Local C++/Rust engines (Basalt / Strata) |
+| Level | Feature flag | What is implemented | Key modules |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 — Core MVP (`v0.1.0`)** | default (no features) | `<CMD>/<REP>/<DONE>` protocol, ~260-token BIOS prompt, dual CLI/`--mcp-server` entrypoint, 4-layer `LoopGuard`, `>2 KB` spill to `.tmcp_tmp/`, async `TaskManager`, `load_cat` for `db/web/git/sys/net` | `src/main.rs`, `protocol.rs`, `guard.rs`, `worker.rs`, `tools/mod.rs` |
+| **Obscura + RAG (`v0.2.0`)** | `web-rag` | Lean embedded browser core (no `obscura-cli`, no CDP): async `reqwest` net with browser UA/timeouts/redirects/streaming bytes, pure-Rust DOM arena parser removing `script/style/nav/footer/svg/ads`, embedded JSON state extractor (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const`), RAM cookie/session state, `tokio::sync::mpsc` stream into pure-Rust chunker + BM25 + Reciprocal Rank Fusion, injectable `ChunkEmbedder` seam for `bge-m3` (`HashingEmbedder` fallback) | `src/obscura/{net,dom,js,browser}.rs`, `src/rag/{chunker,bm25,rrf,pipeline}.rs` |
+| **Tier 2 Zero-Text scaffold (`v0.3.0`)** | `zero-text` | Control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` and spoiler headers `[WEB]`, `[FS]`, `[DB]`, `[SYS]`; pure-Rust lock-free MPMC `SharedRingBuffer` of raw `u32` tokens with atomic `head`/`tail`, per-cell sequence numbers and cache-line padding (no `unsafe`, no heavy deps); `KvRollbackPoint { pos_start, recurrent_state_hash }`; speculative-decoding interception state machine (`PauseAndSnapshot` → `ExecuteTool` → `RollbackAndInject`) | `src/zero_text/mod.rs` |
 
----
-
-## Core Features (v0.1.0 MVP)
-
-- **Dual-Mode Single Binary:**
-  - **Autonomous CLI Agent (`tmcp "task"`):** Connects directly to Ollama or any OpenAI-compatible endpoint (`TMCP_API_URL`, `TMCP_MODEL`, `TMCP_API_KEY`).
-  - **Universal MCP Bridge (`tmcp --mcp-server`):** Exposes a single lightweight `tmcp_exec` tool over standard MCP `stdio` transport for Cursor, Claude Desktop, and VS Code.
-- **4-Layer `LoopGuard`:** Blocks exact duplicate calls, `A -> B -> A -> B` oscillations, and trips a circuit breaker after 3 consecutive errors.
-- **`>2 KB` Context Overflow Guard:** Automatically spills large command outputs into `.tmcp_tmp/` and returns a concise head/tail preview so the agent never blows its context window.
-- **Async Background Workers (`tokio`):** Non-blocking execution via `spawn_task` and `task_status`.
+`web-rag` and `zero-text` are independent Cargo features and compile cleanly together. The default v0.1.0 build stays lean and unchanged in behavior.
 
 ---
 
-## Quick Start
+## Live Web Compression Benchmark (Obscura + BM25/RRF)
+
+Measured on a live Wikipedia article (`Rust (programming language)`, query: `Rust ownership borrow checker memory safety performance`) via the release binary and `web_fetch` over `--mcp-server`:
+
+| Metric | Value |
+| :--- | ---: |
+| Raw fetched HTML | **1,085,027 bytes** |
+| Extracted DOM/JS blocks | 725 |
+| Returned top relevant chunks | 5 |
+| Final relevant `<REP>` payload | **1,383 bytes** |
+| Compression (raw HTML → `<REP>`) | **99.87%** |
+| Ratio | **~785× smaller** |
+
+All noise (scripts, styles, navigation, footer, ads, boilerplate) is discarded in RAM and only relevant chunks reach the model context — **no spill-to-disk is involved** in this filtered path.
+
+```text
+Raw HTML 1,085,027 B  ──Obscura DOM/JS──▶  725 clean blocks  ──BM25 + RRF──▶  1,383 B <REP>
+                       compression 99.87% (~785x) fully in RAM
+```
+
+---
+
+## Quick Start & All Feature Profiles
+
+The binary is `ztmcp`.
+
+### Default — Tier 1 only
 
 ```bash
-# Build release binary
+cargo test
 cargo build --release
-
-# 1. Run as an autonomous agent with local Ollama
-TMCP_MODEL="qwen2.5-coder:7b" ./target/release/tmcp "Inspect src/ and summarize the architecture"
-
-# 2. Run as a lightweight stdio bridge for Cursor / Claude Desktop
-./target/release/tmcp --mcp-server
+./target/release/ztmcp --mcp-server
+TMCP_MODEL="qwen2.5-coder:7b" ./target/release/ztmcp "Inspect src/ and summarize the architecture"
 ```
+
+Environment variables for autonomous CLI mode: `TMCP_API_URL` (default `http://localhost:11434/v1/chat/completions`), `TMCP_MODEL`, `TMCP_API_KEY`.
+
+### Obscura Embedded RAG (`web-rag`)
+
+```bash
+cargo test --features web-rag
+cargo build --release --features web-rag
+./target/release/ztmcp --mcp-server
+```
+
+Inside an MCP `tools/call` (`tmcp_exec`), or the CLI agent, call:
+
+```text
+web_fetch { url: "https://example.com/article", query: "your topic keywords" }
+```
+
+### Zero-Text foundation (`zero-text`)
+
+```bash
+cargo test --features zero-text
+cargo build --release --features zero-text
+```
+
+### Full stack (`web-rag` + `zero-text`)
+
+```bash
+cargo test --features "web-rag zero-text"
+cargo build --release --features "web-rag zero-text"
+./target/release/ztmcp --mcp-server
+```
+
+### Automated benchmark / smoke suite
+
+Runs all 4 test profiles, verifies the release build, and exercises `ztmcp --mcp-server` on a JSON-RPC stream including `LoopGuard` duplicate blocking and `>2KB` spill:
+
+```bash
+./scripts/bench_sim.sh
+```
+
+---
+
+## Core Features (Tier 1 MVP)
+
+- **Dual-Mode Single Binary:**
+  - **Autonomous CLI Agent (`ztmcp "task"`):** Connects directly to Ollama or any OpenAI-compatible endpoint (`TMCP_API_URL`, `TMCP_MODEL`, `TMCP_API_KEY`).
+  - **Universal MCP Bridge (`ztmcp --mcp-server`):** Exposes a single lightweight `tmcp_exec` tool over standard MCP `stdio` transport for Cursor, Claude Desktop, and VS Code.
+- **4-Layer `LoopGuard`:** Blocks exact duplicate calls, `A -> B -> A -> B` oscillations, and trips a circuit breaker after 3 consecutive errors.
+- **`>2 KB` Context Overflow Guard:** Automatically spills large command outputs into `.tmcp_tmp/` and returns a concise head/tail preview so the agent never blows its context window.
+- **Lazy Domain Categories (`load_cat`):** `db`, `web`, `git`, `sys`, `net`.
+- **Async Background Workers (`tokio`):** Non-blocking execution via `spawn_task` and `task_status`.
 
 ---
 
@@ -52,7 +113,7 @@ TMCP_MODEL="qwen2.5-coder:7b" ./target/release/tmcp "Inspect src/ and summarize 
 
 - **[SPEC.md](SPEC.md)** — Full technical specification covering Tier 1 (Signature Wire & Rust Daemon) and Tier 2 (Zero-Text `u32` Ring-Buffer, KV-Cache & Gated DeltaNet State-Snapshot Rollback, and Zero-Copy `Obscura` DOM/RAG streaming).
 - **[PLAN.md](PLAN.md)** — Modular crate layout and phased execution plan.
-- **[TASKS.md](TASKS.md)** — Open milestones and contributor checklist (`v0.1.0` -> `v0.3.0`).
+- **[TASKS.md](TASKS.md)** — Milestone checklist and remaining open items (`bge-m3` ONNX/Candle embedder, `rkyv` schemas, OS `mmap` shared ring, C++ Basalt/Strata hooks).
 
 ---
 
