@@ -26,6 +26,20 @@ pub struct ParsedPage {
 }
 
 impl ParsedPage {
+    /// Parse an in-memory HTML document through Obscura DOM/JS extraction.
+    pub fn from_html(url: &str, html: &str) -> Self {
+        let arena = parse_html(html);
+        let blocks = arena.extract_blocks();
+        let embedded = extract_embedded_data_from_arena(&arena);
+        Self {
+            final_url: url.to_string(),
+            fetched_bytes: html.len(),
+            truncated: false,
+            blocks,
+            embedded,
+        }
+    }
+
     pub fn stream_items(&self) -> Vec<String> {
         let mut items: Vec<String> = self
             .blocks
@@ -219,12 +233,12 @@ pub async fn filter_page(
     .await
 }
 
-pub async fn filter_page_with_embedder(
+async fn rank_page(
     page: &ParsedPage,
     query: &str,
     top_k: usize,
     embedder: Arc<dyn ChunkEmbedder>,
-) -> Result<String, String> {
+) -> Result<(usize, String, Vec<RankedChunk>), String> {
     let items = page.stream_items();
     let item_count = items.len();
     if items.is_empty() {
@@ -261,8 +275,77 @@ pub async fn filter_page_with_embedder(
     if ranked.is_empty() {
         ranked = fallback_top_chunks(&index, top_k);
     }
+    Ok((item_count, effective_query.to_string(), ranked))
+}
 
-    Ok(format_results(page, item_count, effective_query, &ranked))
+pub async fn filter_page_with_embedder(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<String, String> {
+    let (item_count, effective_query, ranked) = rank_page(page, query, top_k, embedder).await?;
+    Ok(format_results(page, item_count, &effective_query, &ranked))
+}
+
+/// Return only the top-ranked clean chunk texts after in-RAM BM25+RRF filtering.
+pub async fn filter_page_facts(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<Vec<String>, String> {
+    let (_, _, ranked) = rank_page(page, query, top_k, embedder).await?;
+    Ok(ranked.into_iter().map(|chunk| chunk.text).collect())
+}
+
+pub fn filter_page_facts_blocking(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<String>, String> {
+    let page = page.clone();
+    let query = query.to_string();
+    block_on(async move {
+        filter_page_facts(
+            &page,
+            &query,
+            top_k,
+            Arc::new(HashingEmbedder::default()),
+        )
+        .await
+    })?
+}
+
+/// Offline helper: parse noisy HTML with Obscura and return only clean facts.
+pub fn filter_html_facts_blocking(
+    html: &str,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<String>, String> {
+    let page = ParsedPage::from_html("inline://html", html);
+    filter_page_facts_blocking(&page, query, top_k)
+}
+
+/// Sync helper for harness/FFI paths: network fetch + Obscura filter -> facts.
+pub fn fetch_facts_blocking(
+    url: &str,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<String>, String> {
+    let url = url.to_string();
+    let query = query.to_string();
+    block_on(async move {
+        let mut session = BrowserSession::new()?;
+        let page = session.fetch_page(&url).await?;
+        filter_page_facts(
+            &page,
+            &query,
+            top_k,
+            Arc::new(HashingEmbedder::default()),
+        )
+        .await
+    })?
 }
 
 fn fallback_top_chunks(index: &RagIndex, top_k: usize) -> Vec<RankedChunk> {

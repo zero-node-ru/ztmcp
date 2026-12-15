@@ -15,7 +15,7 @@ Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON 
 | :--- | :--- | :--- | :--- |
 | **Tier 1 — Core MVP (`v0.1.0`)** | default (no features) | `<CMD>/<REP>/<DONE>` protocol, ~260-token BIOS prompt, dual CLI/`--mcp-server` entrypoint, 4-layer `LoopGuard`, `>2 KB` spill to `.tmcp_tmp/`, async `TaskManager`, `load_cat` for `db/web/git/sys/net` | `src/main.rs`, `protocol.rs`, `guard.rs`, `worker.rs`, `tools/mod.rs` |
 | **Obscura + RAG (`v0.2.0`)** | `web-rag` | Lean embedded browser core (no `obscura-cli`, no CDP): async `reqwest` net with browser UA/timeouts/redirects/streaming bytes, pure-Rust DOM arena parser removing `script/style/nav/footer/svg/ads`, embedded JSON state extractor (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const`), RAM cookie/session state, `tokio::sync::mpsc` stream into pure-Rust chunker + BM25 + Reciprocal Rank Fusion, injectable `ChunkEmbedder` seam for `bge-m3` (`HashingEmbedder` fallback) | `src/obscura/{net,dom,js,browser}.rs`, `src/rag/{chunker,bm25,rrf,pipeline}.rs` |
-| **Tier 2 Zero-Text scaffold (`v0.3.0`)** | `zero-text` | Control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` and spoiler headers `[WEB]`, `[FS]`, `[DB]`, `[SYS]`; pure-Rust lock-free MPMC `SharedRingBuffer` of raw `u32` tokens with atomic `head`/`tail`, per-cell sequence numbers and cache-line padding (no `unsafe`, no heavy deps); `KvRollbackPoint { pos_start, recurrent_state_hash }`; speculative-decoding interception state machine (`PauseAndSnapshot` → `ExecuteTool` → `RollbackAndInject`) | `src/zero_text/mod.rs` |
+| **Tier 2 Zero-Text scaffold (`v0.3.0`)** | `zero-text` | Control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` and spoiler headers `[WEB]`, `[FS]`, `[DB]`, `[SYS]`; pure-Rust lock-free MPMC `SharedRingBuffer` of raw `u32` tokens with atomic `head`/`tail`, per-cell sequence numbers and cache-line padding (no `unsafe`, no heavy deps); `KvRollbackPoint { pos_start, recurrent_state_hash }`; speculative-decoding interception state machine (`PauseAndSnapshot` → `ExecuteTool` → `RollbackAndInject`); `ZeroTextHarness` + `TokenEncoder` seam (`ByteFallbackEncoder`, native Basalt/Strata tokenizer interface); `DeltaNetStateSnapshot` and `BasaltHookAction::RollbackAndPrefill`; C ABI header `include/ztmcp_zero_text.h` with `#[repr(C)]` FFI for the C++ sampler hook | `src/zero_text/{mod,harness,ffi}.rs`, `include/ztmcp_zero_text.h` |
 
 `web-rag` and `zero-text` are independent Cargo features and compile cleanly together. The default v0.1.0 build stays lean and unchanged in behavior.
 
@@ -78,6 +78,14 @@ web_fetch { url: "https://example.com/article", query: "your topic keywords" }
 cargo test --features zero-text
 cargo build --release --features zero-text
 ```
+
+`ZeroTextHarness` orchestrates the full cycle: `<|tool_open|>` captures `pos_start` + a binary `DeltaNetStateSnapshot` and pushes category spoiler tokens into the `SharedRingBuffer`; `<|tool_exec|>` decodes the binary command and filters web noise in RAM via Obscura when `web-rag` is also enabled; `<|tool_close|>` emits `BasaltHookAction::RollbackAndPrefill { truncate_to_pos, restored_state, fact_tokens_u32 }` for the C++ Basalt/Strata sampler hook. C++ integrations include the ABI header:
+
+```c
+#include "include/ztmcp_zero_text.h"
+```
+
+Use `ByteFallbackEncoder` for tests; plug a native tokenizer by implementing the `TokenEncoder` trait (custom control/spoiler token IDs supported).
 
 ### Full stack (`web-rag` + `zero-text`)
 

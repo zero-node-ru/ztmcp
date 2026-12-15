@@ -5,9 +5,26 @@
 //! tokens/spoilers, and KV/recurrent-state rollback interception.
 
 #![allow(dead_code)]
+#![allow(unused_imports)]
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+pub mod ffi;
+pub mod harness;
+
+pub use ffi::{
+    hook_action_to_ffi, ZtBasaltHookAction, ZtByteSpan, ZtDeltaNetStateSnapshot,
+    ZtHookActionCallback, ZtHookRegistration, ZtU32Span, ZtVerifiedTokenBatch,
+    ZTMCP_ZERO_TEXT_ABI_VERSION, ZT_HOOK_ACTION_ROLLBACK_AND_PREFILL,
+};
+pub use harness::{
+    BasaltHookAction, BinaryToolCommand, ByteFallbackEncoder, DeltaNetStateSnapshot,
+    HarnessEvent, SpoilerCategory, TokenEncoder, ToolCommandKind, ZeroTextHarness,
+};
+
+#[cfg(all(test, feature = "web-rag"))]
+mod e2e_tests;
 
 pub const TOOL_OPEN: &str = "<|tool_open|>";
 pub const TOOL_EXEC: &str = "<|tool_exec|>";

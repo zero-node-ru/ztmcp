@@ -1,0 +1,380 @@
+//! C-compatible ABI for the Basalt/Strata post-speculative-decoding hook.
+//!
+//! Layouts mirror `include/ztmcp_zero_text.h`. Rust-side conversion helpers
+//! borrow data owned by `BasaltHookAction`; the C++ side must consume the
+//! descriptor before the owning action is dropped.
+
+use super::harness::{
+    BasaltHookAction, DeltaNetStateSnapshot, HarnessEvent, SpoilerCategory, ZeroTextHarness,
+};
+use super::{TOOL_CLOSE_ID, TOOL_EXEC_ID, TOOL_OPEN_ID};
+use std::os::raw::{c_char, c_void};
+use std::slice;
+
+pub const ZTMCP_ZERO_TEXT_ABI_VERSION: u32 = 1;
+
+pub const ZT_HOOK_ACTION_ROLLBACK_AND_PREFILL: u32 = 1;
+
+pub const ZT_SPOILER_WEB: u32 = 0;
+pub const ZT_SPOILER_FS: u32 = 1;
+pub const ZT_SPOILER_DB: u32 = 2;
+pub const ZT_SPOILER_SYS: u32 = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZtByteSpan {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZtU32Span {
+    pub ptr: *const u32,
+    pub len: usize,
+}
+
+/// Batch emitted by the C++ sampler strictly after speculative verification
+/// (MTP / DFlash 2 / DSpark) commits valid tokens and before UTF-8 detokenization.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZtVerifiedTokenBatch {
+    pub tokens: *const u32,
+    pub len: usize,
+    pub verified_pos_end: usize,
+    pub recurrent_state_hash: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZtDeltaNetStateSnapshot {
+    pub layer_states: ZtByteSpan,
+    pub state_hash: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZtBasaltHookAction {
+    /// `ZT_HOOK_ACTION_ROLLBACK_AND_PREFILL`
+    pub kind: u32,
+    pub truncate_to_pos: usize,
+    pub restored_state: ZtDeltaNetStateSnapshot,
+    pub fact_tokens_u32: ZtU32Span,
+}
+
+/// Optional callback registered by the C++ engine for hook actions.
+pub type ZtHookActionCallback =
+    Option<extern "C" fn(*const ZtBasaltHookAction, *mut std::ffi::c_void)>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ZtHookRegistration {
+    pub callback: ZtHookActionCallback,
+    pub user_data: *mut std::ffi::c_void,
+}
+
+impl From<&DeltaNetStateSnapshot> for ZtDeltaNetStateSnapshot {
+    fn from(snapshot: &DeltaNetStateSnapshot) -> Self {
+        Self {
+            layer_states: ZtByteSpan {
+                ptr: snapshot.layer_states.as_ptr(),
+                len: snapshot.layer_states.len(),
+            },
+            state_hash: snapshot.state_hash,
+        }
+    }
+}
+
+impl From<&BasaltHookAction> for ZtBasaltHookAction {
+    fn from(action: &BasaltHookAction) -> Self {
+        match action {
+            BasaltHookAction::RollbackAndPrefill {
+                truncate_to_pos,
+                restored_state,
+                fact_tokens_u32,
+            } => Self {
+                kind: ZT_HOOK_ACTION_ROLLBACK_AND_PREFILL,
+                truncate_to_pos: *truncate_to_pos,
+                restored_state: restored_state.into(),
+                fact_tokens_u32: ZtU32Span {
+                    ptr: fact_tokens_u32.as_ptr(),
+                    len: fact_tokens_u32.len(),
+                },
+            },
+        }
+    }
+}
+
+pub fn hook_action_to_ffi(action: &BasaltHookAction) -> ZtBasaltHookAction {
+    action.into()
+}
+
+#[no_mangle]
+pub extern "C" fn ztmcp_zero_text_abi_version() -> u32 {
+    ZTMCP_ZERO_TEXT_ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn ztmcp_zero_text_tool_open_id() -> u32 {
+    TOOL_OPEN_ID
+}
+
+#[no_mangle]
+pub extern "C" fn ztmcp_zero_text_tool_exec_id() -> u32 {
+    TOOL_EXEC_ID
+}
+
+#[no_mangle]
+pub extern "C" fn ztmcp_zero_text_tool_close_id() -> u32 {
+    TOOL_CLOSE_ID
+}
+
+#[no_mangle]
+pub extern "C" fn ztmcp_zero_text_spoiler_header(category: u32) -> *const c_char {
+    match category {
+        ZT_SPOILER_WEB => b"[WEB]\0".as_ptr() as *const c_char,
+        ZT_SPOILER_FS => b"[FS]\0".as_ptr() as *const c_char,
+        ZT_SPOILER_DB => b"[DB]\0".as_ptr() as *const c_char,
+        ZT_SPOILER_SYS => b"[SYS]\0".as_ptr() as *const c_char,
+        _ => std::ptr::null(),
+    }
+}
+
+/// Opaque Rust harness handle for the C++ Basalt/Strata sampler loop.
+pub struct ZtZeroTextHarness {
+    inner: ZeroTextHarness,
+}
+
+#[no_mangle]
+pub extern "C" fn ztmcp_zero_text_harness_new() -> *mut ZtZeroTextHarness {
+    Box::into_raw(Box::new(ZtZeroTextHarness {
+        inner: ZeroTextHarness::new(),
+    }))
+}
+
+/// # Safety
+/// `handle` must be a pointer returned by `ztmcp_zero_text_harness_new` and
+/// not used after this call.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_harness_free(handle: *mut ZtZeroTextHarness) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// # Safety
+/// `handle` must be a valid live pointer from `ztmcp_zero_text_harness_new`.
+/// `layer_states` must point to at least `len` readable bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_harness_set_engine_state(
+    handle: *mut ZtZeroTextHarness,
+    position: usize,
+    layer_states: *const u8,
+    len: usize,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let states = if len == 0 {
+        Vec::new()
+    } else {
+        if layer_states.is_null() {
+            return;
+        }
+        slice::from_raw_parts(layer_states, len).to_vec()
+    };
+    (*handle).inner.set_engine_state(position, states);
+}
+
+/// # Safety
+/// `handle` must be a valid live pointer from `ztmcp_zero_text_harness_new`.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_harness_set_category(
+    handle: *mut ZtZeroTextHarness,
+    category: u32,
+) {
+    if handle.is_null() {
+        return;
+    }
+    if let Ok(cat) = SpoilerCategory::from_u8(category as u8) {
+        (*handle).inner.set_category(cat);
+    }
+}
+
+/// Feed tokens that passed speculative verification (MTP / DFlash 2) into the
+/// harness. The callback receives borrowed `ZtBasaltHookAction` descriptors and
+/// must consume/copy them before returning. Returns the number of hook actions
+/// emitted (normally 0 or 1 per batch).
+///
+/// # Safety
+/// `handle` must be valid; `batch` must point to a valid descriptor whose
+/// `tokens` pointer covers `len` `u32` values.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_harness_process_batch(
+    handle: *mut ZtZeroTextHarness,
+    batch: *const ZtVerifiedTokenBatch,
+    callback: ZtHookActionCallback,
+    user_data: *mut c_void,
+) -> usize {
+    if handle.is_null() || batch.is_null() {
+        return 0;
+    }
+    let batch = &*batch;
+    let tokens = if batch.len == 0 {
+        &[][..]
+    } else {
+        if batch.tokens.is_null() {
+            return 0;
+        }
+        slice::from_raw_parts(batch.tokens, batch.len)
+    };
+    let events = (*handle).inner.process_verified_batch(tokens);
+    let mut hook_count = 0usize;
+    for event in events {
+        if let HarnessEvent::HookAction(action) = event {
+            hook_count += 1;
+            if let Some(cb) = callback {
+                let ffi_action = hook_action_to_ffi(&action);
+                cb(&ffi_action, user_data);
+            }
+        }
+    }
+    hook_count
+}
+
+/// # Safety
+/// `registration` and `action` must be valid readable pointers for the call.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_invoke_hook_registration(
+    registration: *const ZtHookRegistration,
+    action: *const ZtBasaltHookAction,
+) {
+    if registration.is_null() || action.is_null() {
+        return;
+    }
+    let registration = &*registration;
+    if let Some(cb) = registration.callback {
+        cb(action, registration.user_data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zero_text::hash_recurrent_state;
+
+    #[test]
+    fn ffi_descriptor_matches_rollback_action() {
+        let state = b"layer0-layer1-state".to_vec();
+        let snapshot = DeltaNetStateSnapshot::capture(state.clone());
+        let action = BasaltHookAction::RollbackAndPrefill {
+            truncate_to_pos: 512,
+            restored_state: snapshot.clone(),
+            fact_tokens_u32: vec![65, 66, 67],
+        };
+        let ffi = hook_action_to_ffi(&action);
+        assert_eq!(ffi.kind, ZT_HOOK_ACTION_ROLLBACK_AND_PREFILL);
+        assert_eq!(ffi.truncate_to_pos, 512);
+        assert_eq!(ffi.restored_state.layer_states.len, state.len());
+        assert!(!ffi.restored_state.layer_states.ptr.is_null());
+        assert_eq!(
+            ffi.restored_state.state_hash,
+            hash_recurrent_state(&state)
+        );
+        assert_eq!(ffi.fact_tokens_u32.len, 3);
+        assert!(!ffi.fact_tokens_u32.ptr.is_null());
+        assert_eq!(ztmcp_zero_text_abi_version(), 1);
+        assert_eq!(ztmcp_zero_text_tool_open_id(), TOOL_OPEN_ID);
+        assert!(!ztmcp_zero_text_spoiler_header(ZT_SPOILER_WEB).is_null());
+        assert!(ztmcp_zero_text_spoiler_header(99).is_null());
+    }
+
+    #[derive(Default)]
+    struct CapturedHook {
+        calls: usize,
+        kind: u32,
+        truncate_to_pos: usize,
+        state: Vec<u8>,
+        state_hash: u64,
+        facts: Vec<u32>,
+    }
+
+    extern "C" fn capture_hook(action: *const ZtBasaltHookAction, user_data: *mut c_void) {
+        let out = unsafe { &mut *(user_data as *mut CapturedHook) };
+        let action = unsafe { &*action };
+        out.calls += 1;
+        out.kind = action.kind;
+        out.truncate_to_pos = action.truncate_to_pos;
+        out.state = unsafe {
+            slice::from_raw_parts(
+                action.restored_state.layer_states.ptr,
+                action.restored_state.layer_states.len,
+            )
+            .to_vec()
+        };
+        out.state_hash = action.restored_state.state_hash;
+        out.facts = unsafe {
+            slice::from_raw_parts(action.fact_tokens_u32.ptr, action.fact_tokens_u32.len).to_vec()
+        };
+    }
+
+    #[test]
+    fn ffi_harness_processes_batch_and_invokes_callback() {
+        use crate::zero_text::harness::{
+            BinaryToolCommand, ByteFallbackEncoder, TokenEncoder, ToolCommandKind,
+        };
+
+        let harness = ztmcp_zero_text_harness_new();
+        assert!(!harness.is_null());
+        let state = b"recurrent-layer-state".to_vec();
+        unsafe {
+            ztmcp_zero_text_harness_set_engine_state(
+                harness,
+                10,
+                state.as_ptr(),
+                state.len(),
+            );
+            ztmcp_zero_text_harness_set_category(harness, ZT_SPOILER_FS);
+        }
+
+        let encoder = ByteFallbackEncoder;
+        let command = BinaryToolCommand::new(
+            SpoilerCategory::Fs,
+            ToolCommandKind::LocalTool {
+                command: "run_cmd { cmd: \"printf FFI_OK\" }".into(),
+            },
+        );
+        let mut tokens = vec![100u32, TOOL_OPEN_ID];
+        tokens.extend(encoder.encode_bytes(&command.encode()));
+        tokens.push(TOOL_EXEC_ID);
+        tokens.push(0xDEAD_BEEF);
+        tokens.push(TOOL_CLOSE_ID);
+
+        let batch = ZtVerifiedTokenBatch {
+            tokens: tokens.as_ptr(),
+            len: tokens.len(),
+            verified_pos_end: tokens.len(),
+            recurrent_state_hash: hash_recurrent_state(&state),
+        };
+        let mut captured = CapturedHook::default();
+        let hook_count = unsafe {
+            ztmcp_zero_text_harness_process_batch(
+                harness,
+                &batch,
+                Some(capture_hook),
+                &mut captured as *mut CapturedHook as *mut c_void,
+            )
+        };
+
+        assert_eq!(hook_count, 1);
+        assert_eq!(captured.calls, 1);
+        assert_eq!(captured.kind, ZT_HOOK_ACTION_ROLLBACK_AND_PREFILL);
+        assert_eq!(captured.truncate_to_pos, 11);
+        assert_eq!(captured.state, state);
+        assert_eq!(captured.state_hash, hash_recurrent_state(&state));
+        assert_eq!(encoder.decode_text(&captured.facts), "FFI_OK");
+        assert!(!captured.facts.contains(&0xDEAD_BEEF));
+
+        unsafe { ztmcp_zero_text_harness_free(harness) };
+    }
+}

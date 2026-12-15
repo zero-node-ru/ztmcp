@@ -8,7 +8,10 @@ pub mod dom;
 pub mod js;
 pub mod net;
 
-pub use browser::{fetch_and_filter_blocking, BrowserSession, ParsedPage};
+pub use browser::{
+    fetch_and_filter_blocking, fetch_facts_blocking, filter_html_facts_blocking,
+    BrowserSession, ParsedPage,
+};
 pub use dom::{parse_html, DomArena, ObscuraDomExtractor, TextBlock};
 pub use js::{extract_embedded_data, EmbeddedData, EmbeddedKind};
 pub use net::{HttpClient, NetConfig};
