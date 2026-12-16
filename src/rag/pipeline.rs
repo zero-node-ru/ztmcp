@@ -2,6 +2,7 @@ use super::bm25::{tokenize, Bm25Index};
 use super::chunker::{chunk_text, ChunkConfig};
 use super::rrf::rrf_fuse;
 use super::{ArenaTextExtractor, ChunkEmbedder};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
@@ -56,6 +57,12 @@ const BOILERPLATE_MARKERS: &[&str] = &[
     "user?id=",
     "sign up for our newsletter",
     "all rights reserved",
+    // Author bios / footers at the end of articles.
+    "is a news writer covering",
+    "is a senior reporter",
+    "is a staff writer",
+    "follow him on",
+    "follow her on",
 ];
 
 /// Soft demotion factor applied to BM25 scores of boilerplate chunks. The
@@ -68,6 +75,60 @@ fn boilerplate_penalty(text: &str) -> f64 {
     } else {
         1.0
     }
+}
+
+const DEDUP_OVERLAP_THRESHOLD: f64 = 0.8;
+
+fn normalize_for_dedup(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn word_overlap(a: &str, b: &str) -> f64 {
+    let a: HashSet<&str> = a.split_whitespace().collect();
+    let b: HashSet<&str> = b.split_whitespace().collect();
+    // Short chunks (headings, labels) are too ambiguous for set overlap.
+    if a.len() < 4 || b.len() < 4 {
+        return 0.0;
+    }
+    let intersection = a.intersection(&b).count();
+    intersection as f64 / a.len().min(b.len()) as f64
+}
+
+fn char_bigram_overlap(a: &str, b: &str) -> f64 {
+    if a.chars().count() < 40 || b.chars().count() < 40 {
+        return 0.0;
+    }
+    let grams = |text: &str| -> HashSet<(char, char)> {
+        let chars: Vec<char> = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let a = grams(a);
+    let b = grams(b);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    a.intersection(&b).count() as f64 / a.len().min(b.len()) as f64
+}
+
+/// A candidate is a duplicate when it is identical to, contained in, or
+/// heavily overlaps an already selected chunk.
+fn is_duplicate_chunk(candidate: &str, selected: &[String]) -> bool {
+    let candidate = normalize_for_dedup(candidate);
+    if candidate.is_empty() {
+        return true;
+    }
+    selected.iter().any(|previous| {
+        candidate == *previous
+            || previous.contains(&candidate)
+            || word_overlap(&candidate, previous) > DEDUP_OVERLAP_THRESHOLD
+            || char_bigram_overlap(&candidate, previous) > DEDUP_OVERLAP_THRESHOLD
+    })
 }
 
 impl RagIndex {
@@ -151,19 +212,28 @@ impl RagIndex {
         }
 
         let fused = rrf_fuse(&fusion_inputs, rrf_k);
-        fused
-            .into_iter()
-            .take(top_k)
-            .filter_map(|(id, fusion_score)| {
-                self.chunks.get(id).map(|chunk| RankedChunk {
-                    id,
-                    text: chunk.text.clone(),
-                    fusion_score,
-                    bm25_score: bm25_scores[id],
-                    dense_score: dense_scores[id],
-                })
-            })
-            .collect()
+        let mut selected = Vec::with_capacity(top_k);
+        let mut selected_texts: Vec<String> = Vec::new();
+        for (id, fusion_score) in fused {
+            let Some(chunk) = self.chunks.get(id) else {
+                continue;
+            };
+            if is_duplicate_chunk(&chunk.text, &selected_texts) {
+                continue;
+            }
+            selected_texts.push(normalize_for_dedup(&chunk.text));
+            selected.push(RankedChunk {
+                id,
+                text: chunk.text.clone(),
+                fusion_score,
+                bm25_score: bm25_scores[id],
+                dense_score: dense_scores[id],
+            });
+            if selected.len() == top_k {
+                break;
+            }
+        }
+        selected
     }
 }
 
@@ -416,6 +486,94 @@ mod tests {
         let boilerplate = ranked.iter().find(|r| r.id == 0).unwrap();
         let clean = ranked.iter().find(|r| r.id == 1).unwrap();
         assert!(boilerplate.bm25_score < clean.bm25_score);
+    }
+
+    #[test]
+    fn deduplicates_ranked_chunks() {
+        let duplicate =
+            "Wikimedia says its hardware costs have tripled and AI bot traffic is not helping (/ai/1)";
+        let near_duplicate =
+            "Verge card headline about artificial intelligence policy and technology today";
+        let near_original =
+            "Verge card headline about artificial intelligence policy and technology";
+        let index = RagIndex::from_chunks(vec![
+            RagChunk {
+                id: 0,
+                text: duplicate.to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 1,
+                text: duplicate.to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 2,
+                text: near_original.to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 3,
+                text: near_duplicate.to_string(),
+                embedding: None,
+            },
+        ]);
+        let ranked = index.rank(
+            "Wikimedia hardware costs AI bot traffic artificial intelligence policy technology",
+            None,
+            4,
+            60.0,
+        );
+        let texts: Vec<&str> = ranked.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts.iter().filter(|t| **t == duplicate).count(), 1);
+        let near_count = texts
+            .iter()
+            .filter(|t| **t == near_original || **t == near_duplicate)
+            .count();
+        assert_eq!(near_count, 1);
+        assert_eq!(ranked.len(), 2);
+    }
+
+    #[test]
+    fn dedup_keeps_paragraph_after_short_heading() {
+        let index = RagIndex::from_chunks(vec![
+            RagChunk {
+                id: 0,
+                text: "## Safety".to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 1,
+                text: "Safety properties guaranteed by Rust include memory safety and data race freedom."
+                    .to_string(),
+                embedding: None,
+            },
+        ]);
+        let ranked = index.rank("safety", None, 2, 60.0);
+        assert_eq!(ranked.len(), 2);
+    }
+
+    #[test]
+    fn demotes_author_bio_chunks() {
+        let index = RagIndex::from_chunks(vec![
+            RagChunk {
+                id: 0,
+                text: "Jane Doe is a senior reporter covering AI technology policy for The Verge."
+                    .to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 1,
+                text: "AI technology policy: the new rules shaping artificial intelligence."
+                    .to_string(),
+                embedding: None,
+            },
+        ]);
+        let ranked = index.rank("AI technology policy", None, 2, 60.0);
+        assert_eq!(ranked[0].id, 1);
+        let bio = ranked.iter().find(|r| r.id == 0).unwrap();
+        let article = ranked.iter().find(|r| r.id == 1).unwrap();
+        assert!(bio.bm25_score < article.bm25_score);
     }
 
     #[tokio::test]

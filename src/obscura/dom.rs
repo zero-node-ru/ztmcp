@@ -201,6 +201,18 @@ impl DomArena {
                     return;
                 }
                 let tag = node.tag.as_deref().unwrap_or("");
+                if tag == "tr" {
+                    if let Some(text) = self.aggregator_row_title(id) {
+                        out.push(TextBlock {
+                            kind: BlockKind::Paragraph,
+                            text,
+                        });
+                        return;
+                    }
+                    if self.is_aggregator_metadata_row(id) {
+                        return;
+                    }
+                }
                 if is_heading(tag) {
                     let text = self.inline_text(id, false);
                     if !text.is_empty() {
@@ -285,6 +297,16 @@ impl DomArena {
                     return;
                 }
                 let tag = node.tag.as_deref().unwrap_or("");
+                if tag == "tr" {
+                    if let Some(text) = self.aggregator_row_title(id) {
+                        out.push_str(&text);
+                        out.push(' ');
+                        return;
+                    }
+                    if self.is_aggregator_metadata_row(id) {
+                        return;
+                    }
+                }
                 if tag == "br" {
                     out.push(' ');
                     return;
@@ -313,12 +335,16 @@ impl DomArena {
                         out.push_str(&label);
                         if let Some(href) = href {
                             let lower = href.to_ascii_lowercase();
-                            // In-page anchors and service links (upvotes, user
-                            // profiles) are navigation, not content: keep the
-                            // label but do not leak the URL into the block.
+                            // In-page anchors and service links (upvotes,
+                            // profiles, item/site metadata) are navigation,
+                            // not content: keep the label but do not leak the
+                            // URL into the block.
                             let is_anchor = lower.starts_with('#');
                             let is_service =
-                                lower.contains("vote?id=") || lower.contains("user?id=");
+                                lower.contains("vote?id=")
+                                    || lower.contains("user?id=")
+                                    || lower.contains("from?site=")
+                                    || lower.contains("item?id=");
                             if !is_anchor && !is_service {
                                 out.push_str(&format!(" ({})", href));
                             }
@@ -336,6 +362,89 @@ impl DomArena {
                 }
             }
         }
+    }
+
+    fn row_has_nested_table(&self, id: usize) -> bool {
+        let node = &self.nodes[id];
+        for &child in &node.children {
+            let child_node = &self.nodes[child];
+            if child_node.kind != NodeKind::Element {
+                continue;
+            }
+            if child_node.tag.as_deref() == Some("table") {
+                return true;
+            }
+            if self.row_has_nested_table(child) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn row_raw_text(&self, id: usize) -> String {
+        normalize_text(&decode_html_entities(&node_raw_text(self, id)))
+    }
+
+    fn row_content_links(&self, id: usize) -> Vec<(String, String)> {
+        let mut links = Vec::new();
+        self.collect_row_links(id, &mut links);
+        links
+    }
+
+    fn collect_row_links(&self, id: usize, out: &mut Vec<(String, String)>) {
+        let node = &self.nodes[id];
+        match node.kind {
+            NodeKind::Element => {
+                let tag = node.tag.as_deref().unwrap_or("");
+                if tag == "a" {
+                    let label =
+                        normalize_text(&decode_html_entities(&node_raw_text(self, id)));
+                    let href = self
+                        .attr(id, "href")
+                        .map(|h| decode_html_entities(h.trim()))
+                        .unwrap_or_default();
+                    if label.chars().count() >= 15 && is_content_href(&href) {
+                        out.push((label, href));
+                    }
+                    return;
+                }
+                for &child in &node.children {
+                    self.collect_row_links(child, out);
+                }
+            }
+            NodeKind::Document => {
+                for &child in &node.children {
+                    self.collect_row_links(child, out);
+                }
+            }
+            NodeKind::Text => {}
+        }
+    }
+
+    /// Aggregator rows (Hacker News and friends) mix a real headline link with
+    /// vote/comment counters in one table row. Keep only `headline (url)`.
+    fn aggregator_row_title(&self, id: usize) -> Option<String> {
+        if self.row_has_nested_table(id) {
+            return None;
+        }
+        if !is_aggregator_metadata(&self.row_raw_text(id)) {
+            return None;
+        }
+        let links = self.row_content_links(id);
+        if links.len() == 1 {
+            let (label, href) = &links[0];
+            Some(format!("{} ({})", label, href))
+        } else {
+            None
+        }
+    }
+
+    fn is_aggregator_metadata_row(&self, id: usize) -> bool {
+        if self.row_has_nested_table(id) {
+            return false;
+        }
+        self.row_content_links(id).is_empty()
+            && is_aggregator_metadata(&self.row_raw_text(id))
     }
 
     fn is_block_element(&self, id: usize) -> bool {
@@ -419,6 +528,34 @@ fn is_noise_tag(tag: &str) -> bool {
     )
 }
 
+fn is_content_href(href: &str) -> bool {
+    let lower = href.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with('#') || lower.starts_with("javascript:") {
+        return false;
+    }
+    !(lower.contains("vote?id=")
+        || lower.contains("user?id=")
+        || lower.contains("from?site=")
+        || lower.contains("item?id="))
+}
+
+/// Aggregator chrome such as `1248 points by bob 4 hours ago | 578 comments`.
+/// Require at least two marker families so a single word like "comments" in a
+/// normal data table does not trigger row suppression.
+fn is_aggregator_metadata(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let markers = [
+        "points",
+        "comments",
+        "hours ago",
+        "minutes ago",
+        "hour ago",
+        "minute ago",
+        " by ",
+    ];
+    markers.iter().filter(|marker| lower.contains(*marker)).count() >= 2
+}
+
 fn is_block_tag(tag: &str) -> bool {
     is_heading(tag)
         || matches!(
@@ -428,6 +565,7 @@ fn is_block_tag(tag: &str) -> bool {
                 | "aside"
                 | "blockquote"
                 | "body"
+                | "center"
                 | "details"
                 | "div"
                 | "dl"
@@ -851,6 +989,38 @@ mod tests {
         assert!(joined.contains("upvote"));
         assert!(joined.contains("alice"));
         assert!(joined.contains("docs (https://example.com/doc)"));
+    }
+
+    #[test]
+    fn cleans_aggregator_table_rows() {
+        let html = r#"
+        <html><body><table>
+          <tr class="athing">
+            <td class="title"><span class="rank">1.</span>
+              <a href="https://example.com/story">A sufficiently long headline</a>
+            </td>
+          </tr>
+          <tr><td class="subtext">1248 points by alice 4 hours ago | 578 comments</td></tr>
+          <tr class="athing">
+            <td><a href="https://example.com/second">Second headline long enough</a></td>
+          </tr>
+          <tr><td class="subtext">5 points by bob 10 minutes ago | 2 comments</td></tr>
+          <tr>
+            <td><a href="https://example.com/third">Third headline long enough</a></td>
+            <td>42 points by carol 2 hours ago | 7 comments</td>
+          </tr>
+        </table></body></html>
+        "#;
+        let joined = parse_html(html).extract_text_blocks().join("\n");
+        assert!(joined.contains("A sufficiently long headline (https://example.com/story)"));
+        assert!(joined.contains("Second headline long enough (https://example.com/second)"));
+        assert!(joined.contains("Third headline long enough (https://example.com/third)"));
+        assert!(!joined.contains("points"));
+        assert!(!joined.contains("comments"));
+        assert!(!joined.contains("hours ago"));
+        assert!(!joined.contains("minutes ago"));
+        assert!(!joined.contains("1248"));
+        assert!(!joined.contains("578"));
     }
 
     #[test]
