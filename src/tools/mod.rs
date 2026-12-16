@@ -71,7 +71,11 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         "web_fetch" => {
             let url = extract_field(args_str, "url").ok_or("Missing field: url")?;
             let query = extract_field(args_str, "query").unwrap_or_default();
-            crate::obscura::fetch_and_filter_blocking(&url, &query)?
+            #[cfg(all(feature = "web-rag", feature = "zero-text"))]
+            let output = crate::zero_text::harness::run_live_web_fetch_zero_text(&url, &query)?;
+            #[cfg(all(feature = "web-rag", not(feature = "zero-text")))]
+            let output = crate::obscura::fetch_and_filter_blocking(&url, &query)?;
+            output
         }
         _ => return Err(format!("Unknown command: {}", name)),
     };

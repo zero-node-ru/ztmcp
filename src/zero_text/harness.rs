@@ -526,6 +526,124 @@ fn run_obscura_fetch(url: &str, query: &str) -> Result<Vec<String>, String> {
     Err("web-rag feature is not enabled; Obscura fetch unavailable".to_string())
 }
 
+/// Telemetry from a live zero-text `web_fetch`, exposed for tests.
+#[cfg(feature = "web-rag")]
+#[derive(Debug, Clone)]
+pub(crate) struct ZeroTextLiveTelemetry {
+    pub discarded_u32: usize,
+    pub fact_u32: usize,
+    pub ring_u32: usize,
+    pub ring_tokens: Vec<u32>,
+    pub facts: String,
+}
+
+/// Run a live `web_fetch` as a token-level zero-text cycle: `<|tool_open|>`
+/// pushes `[WEB]` into the ring, the binary command is executed under
+/// `<|tool_exec|>`, a noise tail is discarded, and `<|tool_close|>` rolls the
+/// KV/recurrent state back to position 0 with the clean fact tokens.
+#[cfg(feature = "web-rag")]
+pub fn run_live_web_fetch_zero_text(url: &str, query: &str) -> Result<String, String> {
+    run_live_web_fetch_zero_text_impl(url, query).map(|(text, _)| text)
+}
+
+#[cfg(feature = "web-rag")]
+pub(crate) fn run_live_web_fetch_zero_text_impl(
+    url: &str,
+    query: &str,
+) -> Result<(String, ZeroTextLiveTelemetry), String> {
+    let encoder = ByteFallbackEncoder;
+    let ring = SharedRingBuffer::new(16_384);
+    let mut harness =
+        ZeroTextHarness::with_encoder_and_ring(Arc::new(encoder), ring.clone());
+    harness.set_engine_state(0, b"live-mcp-session".to_vec());
+    harness.set_category(SpoilerCategory::Web);
+
+    let command = BinaryToolCommand::new(
+        SpoilerCategory::Web,
+        ToolCommandKind::WebFetch {
+            url: url.to_string(),
+            query: query.to_string(),
+        },
+    );
+    let command_tokens = encoder.encode_bytes(&command.encode());
+
+    let mut stream = Vec::with_capacity(command_tokens.len() + 8);
+    stream.push(TOOL_OPEN_ID);
+    stream.extend_from_slice(&command_tokens);
+    stream.push(TOOL_EXEC_ID);
+    // Garbage "logits" tail after the tool call: must be discarded, never
+    // forwarded and never mixed into the facts.
+    stream.extend_from_slice(&[0xDEAD_BEEF, 0xCAFE_BABE, 0x0BAD_F00D]);
+    stream.push(TOOL_CLOSE_ID);
+
+    let events = harness.process_verified_batch(&stream);
+    if !events
+        .iter()
+        .any(|event| matches!(event, HarnessEvent::HookAction(_)))
+    {
+        return Err("zero-text harness did not emit a hook action".to_string());
+    }
+
+    let action = harness
+        .last_hook_action()
+        .cloned()
+        .ok_or("zero-text harness produced no rollback action")?;
+    let BasaltHookAction::RollbackAndPrefill {
+        truncate_to_pos,
+        restored_state,
+        fact_tokens_u32,
+    } = action;
+    if truncate_to_pos != 0 {
+        return Err(format!(
+            "unexpected rollback position: {} (expected 0)",
+            truncate_to_pos
+        ));
+    }
+    if !restored_state.verify_hash() {
+        return Err("restored recurrent state hash mismatch".to_string());
+    }
+
+    // Drain the shared ring: spoiler header first, then clean fact tokens.
+    let mut ring_tokens = Vec::new();
+    while let Some(token) = ring.try_pop() {
+        ring_tokens.push(token);
+    }
+    let spoiler_tokens = encoder.spoiler_tokens(SpoilerCategory::Web);
+    if !ring_tokens.starts_with(&spoiler_tokens) {
+        return Err("shared ring does not start with the [WEB] spoiler".to_string());
+    }
+    let ring_facts = &ring_tokens[spoiler_tokens.len()..];
+    if ring_facts != fact_tokens_u32.as_slice() {
+        return Err("shared ring facts diverge from hook action facts".to_string());
+    }
+    let facts = encoder.decode_text(ring_facts);
+    if facts.trim_start().starts_with("ERROR:") {
+        return Err(facts.trim().to_string());
+    }
+    if facts.is_empty() {
+        return Err("zero-text web_fetch produced no fact tokens".to_string());
+    }
+
+    let discarded_u32 = harness.discarded_tokens();
+    let telemetry = ZeroTextLiveTelemetry {
+        discarded_u32,
+        fact_u32: fact_tokens_u32.len(),
+        ring_u32: ring_tokens.len(),
+        ring_tokens,
+        facts: facts.clone(),
+    };
+    let text = format!(
+        "web_fetch_zt {} (discarded_u32={}, fact_u32={}, ring_u32={}) query=\"{}\":\n{}",
+        url,
+        telemetry.discarded_u32,
+        telemetry.fact_u32,
+        telemetry.ring_u32,
+        query,
+        facts
+    );
+    Ok((text, telemetry))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

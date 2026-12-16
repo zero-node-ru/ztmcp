@@ -1,8 +1,9 @@
 #![cfg(feature = "web-rag")]
 
 use super::harness::{
-    BasaltHookAction, BinaryToolCommand, ByteFallbackEncoder, HarnessEvent, SpoilerCategory,
-    TokenEncoder, ToolCommandKind, ZeroTextHarness,
+    run_live_web_fetch_zero_text, run_live_web_fetch_zero_text_impl, BasaltHookAction,
+    BinaryToolCommand, ByteFallbackEncoder, HarnessEvent, SpoilerCategory, TokenEncoder,
+    ToolCommandKind, ZeroTextHarness,
 };
 use super::{SharedRingBuffer, TOOL_CLOSE_ID, TOOL_EXEC_ID, TOOL_OPEN_ID};
 use std::sync::Arc;
@@ -167,4 +168,96 @@ fn full_cycle_tool_open_snapshot_obscura_filter_rollback() {
         vec![103]
     );
     assert!(harness.discarded_tokens() >= command_token_count + 2);
+}
+
+#[test]
+fn live_web_fetch_runs_through_shared_ring_buffer() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let noisy_html = r#"
+    <html>
+      <head>
+        <title>Ignore me</title>
+        <script>window.analytics = "tracking script noise";</script>
+        <style>.hidden { display: none; }</style>
+      </head>
+      <body>
+        <nav><a href="/">Home menu noise</a></nav>
+        <main>
+          <h1>Solar Powered Sensor Review</h1>
+          <p>This sensor measures sunlight intensity and reports over the network.</p>
+          <div class="ad-banner">Buy cheap shoes advertisement noise</div>
+          <p>Battery life reaches two years in low power mode.</p>
+        </main>
+        <footer>Footer legal noise</footer>
+      </body>
+    </html>
+    "#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let html = noisy_html.to_string();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        }
+    });
+
+    let url = format!("http://{}/page", addr);
+
+    // Public path used by the `web_fetch` dispatcher.
+    let text =
+        run_live_web_fetch_zero_text(&url, "solar sensor sunlight battery").unwrap();
+    assert!(text.starts_with(&format!("web_fetch_zt {}", url)), "{text}");
+    assert!(text.contains("discarded_u32="), "{text}");
+    assert!(text.contains("fact_u32="), "{text}");
+    assert!(text.contains("ring_u32="), "{text}");
+    assert!(text.contains("Solar Powered Sensor Review"), "{text}");
+    assert!(text.contains("sunlight"), "{text}");
+    assert!(!text.contains("menu noise"), "{text}");
+    assert!(!text.contains("cheap shoes"), "{text}");
+    assert!(!text.contains("Footer legal noise"), "{text}");
+    assert!(!text.contains("tracking script noise"), "{text}");
+    assert!(!text.contains("900001"), "{text}");
+
+    // Same cycle, with telemetry so the ring contents can be inspected.
+    let (_text, telemetry) =
+        run_live_web_fetch_zero_text_impl(&url, "solar sensor sunlight battery").unwrap();
+    server.join().unwrap();
+
+    let encoder = ByteFallbackEncoder;
+    let spoiler = encoder.spoiler_tokens(SpoilerCategory::Web);
+    assert_eq!(encoder.decode_text(&spoiler), "[WEB]");
+    assert!(telemetry.ring_tokens.starts_with(&spoiler));
+    assert_eq!(
+        encoder.decode_text(&telemetry.ring_tokens[..spoiler.len()]),
+        SpoilerCategory::Web.header()
+    );
+    let ring_facts = &telemetry.ring_tokens[spoiler.len()..];
+    assert_eq!(ring_facts.len(), telemetry.fact_u32);
+    assert_eq!(telemetry.ring_u32, telemetry.ring_tokens.len());
+    assert_eq!(encoder.decode_text(ring_facts), telemetry.facts);
+    assert!(telemetry.facts.contains("sunlight"));
+    assert!(!telemetry.facts.contains("menu noise"));
+    // Command tokens and the garbage tail are dropped, not forwarded.
+    assert!(telemetry.discarded_u32 > 0);
 }
