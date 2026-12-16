@@ -8,6 +8,8 @@ use crate::bm25::{tokenize, Bm25Index};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".tmcp_tmp"];
 const TOP_K: usize = 6;
@@ -16,6 +18,9 @@ const DEFINITION_BOOST: f64 = 1.35;
 const WINDOW_LINES: usize = 35;
 const MAX_BLOCK_LINES: usize = 45;
 const MAX_MAP_SYMBOLS: usize = 8;
+const AUTO_OUTLINE_DEPTH_THRESHOLD: usize = 40;
+const AUTO_OUTLINE_DEPTH: usize = 2;
+const FRAGMENT_CACHE_CAPACITY: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Syntax {
@@ -102,8 +107,65 @@ struct Fragment {
     text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheFingerprint {
+    file_count: usize,
+    total_bytes: u64,
+    max_mtime: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+struct FragmentCacheEntry {
+    key: PathBuf,
+    fingerprint: CacheFingerprint,
+    fragments: Vec<Fragment>,
+}
+
+#[cfg(test)]
+static CACHE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn fragment_cache() -> &'static Mutex<Vec<FragmentCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<FragmentCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn get_cached_fragments(key: &Path, fingerprint: &CacheFingerprint) -> Option<Vec<Fragment>> {
+    let mut cache = fragment_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pos = cache.iter().position(|entry| entry.key == key)?;
+    if cache[pos].fingerprint != *fingerprint {
+        cache.remove(pos);
+        return None;
+    }
+    let entry = cache.remove(pos);
+    let fragments = entry.fragments.clone();
+    cache.insert(0, entry);
+    #[cfg(test)]
+    CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some(fragments)
+}
+
+fn put_cached_fragments(key: PathBuf, fingerprint: CacheFingerprint, fragments: Vec<Fragment>) {
+    let mut cache = fragment_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+        cache.remove(pos);
+    }
+    cache.insert(
+        0,
+        FragmentCacheEntry {
+            key,
+            fingerprint,
+            fragments,
+        },
+    );
+    cache.truncate(FRAGMENT_CACHE_CAPACITY);
+}
+
 /// Extract a compact structural outline of a source file or directory tree.
-pub fn code_outline(path: &str) -> Result<String, String> {
+pub fn code_outline(path: &str, max_depth: Option<usize>) -> Result<String, String> {
     let raw = if path.trim().is_empty() { "." } else { path.trim() };
     let target = Path::new(raw);
     let meta = fs::symlink_metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
@@ -111,42 +173,28 @@ pub fn code_outline(path: &str) -> Result<String, String> {
         let mut files = Vec::new();
         collect_files(target, target, raw, &mut files)?;
         files.sort_by(|a, b| a.display.cmp(&b.display));
+        let effective_depth = match max_depth {
+            Some(depth) => Some(depth),
+            None if files.len() > AUTO_OUTLINE_DEPTH_THRESHOLD => Some(AUTO_OUTLINE_DEPTH),
+            None => None,
+        };
         let mut out = format!("# outline {} ({} files)\n", normalize_display(raw), files.len());
-        for wf in files {
-            let bytes = match fs::read(&wf.full) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            if bytes.contains(&0) {
-                continue;
-            }
-            let content = match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let syntax = syntax_for_path(&wf.full, &content);
-            let entries = parse_outline(&content, syntax);
-            let line_count = content.lines().count();
-            let mut symbols = Vec::new();
-            let mut extra = 0usize;
-            for entry in &entries {
-                if let Some(sym) = symbol_summary(entry) {
-                    if symbols.len() < MAX_MAP_SYMBOLS {
-                        symbols.push(sym);
-                    } else {
-                        extra += 1;
+        match effective_depth {
+            None => {
+                for wf in &files {
+                    if let Some(line) = outline_file_line(&wf.full, &wf.display) {
+                        out.push_str(&line);
+                        out.push('\n');
                     }
                 }
             }
-            if symbols.is_empty() {
-                out.push_str(&format!("{} ({}L)\n", wf.display, line_count));
-            } else {
-                let mut line = format!("{} ({}L): {}", wf.display, line_count, symbols.join(", "));
-                if extra > 0 {
-                    line.push_str(&format!(" (+{} more)", extra));
+            Some(depth) => {
+                let mut lines = Vec::new();
+                collect_outline_entries(target, target, raw, 0, depth, &mut lines)?;
+                for line in lines {
+                    out.push_str(&line);
+                    out.push('\n');
                 }
-                out.push_str(&line);
-                out.push('\n');
             }
         }
         Ok(out)
@@ -173,6 +221,113 @@ pub fn code_outline(path: &str) -> Result<String, String> {
     }
 }
 
+fn outline_file_line(full: &Path, display: &str) -> Option<String> {
+    let bytes = fs::read(full).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let content = String::from_utf8(bytes).ok()?;
+    let syntax = syntax_for_path(full, &content);
+    let entries = parse_outline(&content, syntax);
+    let line_count = content.lines().count();
+    let mut symbols = Vec::new();
+    let mut extra = 0usize;
+    for entry in &entries {
+        if let Some(sym) = symbol_summary(entry) {
+            if symbols.len() < MAX_MAP_SYMBOLS {
+                symbols.push(sym);
+            } else {
+                extra += 1;
+            }
+        }
+    }
+    if symbols.is_empty() {
+        Some(format!("{} ({}L)", display, line_count))
+    } else {
+        let mut line = format!("{} ({}L): {}", display, line_count, symbols.join(", "));
+        if extra > 0 {
+            line.push_str(&format!(" (+{} more)", extra));
+        }
+        Some(line)
+    }
+}
+
+fn collect_outline_entries(
+    root: &Path,
+    current: &Path,
+    base: &str,
+    dir_depth: usize,
+    max_depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let read_dir = fs::read_dir(current).map_err(|e| format!("{}: {}", current.display(), e))?;
+    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if file_type.is_dir() {
+            if IGNORED_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            let child_depth = dir_depth + 1;
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(&entry.path())
+                .to_path_buf();
+            if child_depth >= max_depth {
+                let display = format!("{}/", join_display(base, &rel));
+                let (files, lines) = summarize_text_tree(&entry.path())?;
+                out.push(format!("{} ({} files, {}L)", display, files, lines));
+            } else {
+                collect_outline_entries(root, &entry.path(), base, child_depth, max_depth, out)?;
+            }
+        } else if file_type.is_file() {
+            let file_depth = dir_depth + 1;
+            if file_depth <= max_depth {
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(&entry.path())
+                    .to_path_buf();
+                let display = join_display(base, &rel);
+                if let Some(line) = outline_file_line(&entry.path(), &display) {
+                    out.push(line);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn summarize_text_tree(dir: &Path) -> Result<(usize, usize), String> {
+    let mut files = Vec::new();
+    collect_files(dir, dir, "", &mut files)?;
+    let mut file_count = 0usize;
+    let mut line_count = 0usize;
+    for wf in files {
+        let bytes = match fs::read(&wf.full) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let content = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        file_count += 1;
+        line_count += content.lines().count();
+    }
+    Ok((file_count, line_count))
+}
+
 /// Search source files for semantically coherent code blocks with BM25.
 pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     let query = query.trim();
@@ -182,37 +337,7 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     let raw = if path.trim().is_empty() { "." } else { path.trim() };
     let target = Path::new(raw);
     let meta = fs::symlink_metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
-    let mut fragments = Vec::new();
-
-    if meta.is_file() {
-        let content = read_text_file(target)?;
-        let syntax = syntax_for_path(target, &content);
-        let display = normalize_display(raw);
-        fragments.extend(collect_file_fragments(&content, &display, syntax));
-    } else if meta.is_dir() {
-        let mut files = Vec::new();
-        collect_files(target, target, raw, &mut files)?;
-        files.sort_by(|a, b| a.display.cmp(&b.display));
-        for wf in files {
-            let bytes = match fs::read(&wf.full) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            if bytes.contains(&0) {
-                continue;
-            }
-            let content = match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let syntax = syntax_for_path(&wf.full, &content);
-            fragments.extend(collect_file_fragments(&content, &wf.display, syntax));
-        }
-    } else {
-        return Err(format!("Unsupported path: {}", raw));
-    }
-
-    fragments = deduplicate_fragments(fragments);
+    let fragments = load_search_fragments(raw, target, &meta)?;
     if fragments.is_empty() {
         return Ok("No code matches found.".to_string());
     }
@@ -264,6 +389,84 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     }
 
     Ok(format_search_results(&selected, MAX_OUTPUT_BYTES))
+}
+
+fn load_search_fragments(
+    raw: &str,
+    target: &Path,
+    meta: &fs::Metadata,
+) -> Result<Vec<Fragment>, String> {
+    let mut dir_files: Option<Vec<WalkedFile>> = None;
+    let fingerprint = if meta.is_file() {
+        let file_meta = fs::metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
+        CacheFingerprint {
+            file_count: 1,
+            total_bytes: file_meta.len(),
+            max_mtime: file_meta.modified().ok(),
+        }
+    } else if meta.is_dir() {
+        let mut files = Vec::new();
+        collect_files(target, target, raw, &mut files)?;
+        files.sort_by(|a, b| a.display.cmp(&b.display));
+        let fingerprint = fingerprint_for_files(&files);
+        dir_files = Some(files);
+        fingerprint
+    } else {
+        return Err(format!("Unsupported path: {}", raw));
+    };
+
+    let key = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if let Some(cached) = get_cached_fragments(&key, &fingerprint) {
+        return Ok(cached);
+    }
+
+    let mut fragments = Vec::new();
+    if meta.is_file() {
+        let content = read_text_file(target)?;
+        let syntax = syntax_for_path(target, &content);
+        let display = normalize_display(raw);
+        fragments.extend(collect_file_fragments(&content, &display, syntax));
+    } else {
+        for wf in dir_files.unwrap_or_default() {
+            let bytes = match fs::read(&wf.full) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let content = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let syntax = syntax_for_path(&wf.full, &content);
+            fragments.extend(collect_file_fragments(&content, &wf.display, syntax));
+        }
+    }
+    let fragments = deduplicate_fragments(fragments);
+    put_cached_fragments(key, fingerprint, fragments.clone());
+    Ok(fragments)
+}
+
+fn fingerprint_for_files(files: &[WalkedFile]) -> CacheFingerprint {
+    let mut total_bytes = 0u64;
+    let mut max_mtime: Option<SystemTime> = None;
+    for wf in files {
+        if let Ok(meta) = fs::metadata(&wf.full) {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if let Ok(modified) = meta.modified() {
+                max_mtime = Some(match max_mtime {
+                    Some(current) => current.max(modified),
+                    None => modified,
+                });
+            }
+        }
+    }
+    CacheFingerprint {
+        file_count: files.len(),
+        total_bytes,
+        max_mtime,
+    }
 }
 
 fn is_symbol_definition(text: &str) -> bool {
@@ -1180,7 +1383,7 @@ mod tests {
 }
 ";
         fs::write(&file, content).unwrap();
-        let out = code_outline(file.to_str().unwrap()).unwrap();
+        let out = code_outline(file.to_str().unwrap(), None).unwrap();
         assert!(out.contains("L1-L1 use std::collections::HashMap;"), "{out}");
         assert!(out.contains("L2-L2 mod inner;"), "{out}");
         assert!(out.contains("L3-L5 pub struct Widget<T>"), "{out}");
@@ -1216,7 +1419,7 @@ mod tests {
         .unwrap();
         fs::write(dir.join(".tmcp_tmp/cache.rs"), "pub fn ghost_tmp() {}\n").unwrap();
 
-        let out = code_outline(dir.to_str().unwrap()).unwrap();
+        let out = code_outline(dir.to_str().unwrap(), None).unwrap();
         assert!(out.contains("src/lib.rs (3L): pub struct Visible, pub fn api"), "{out}");
         assert!(!out.contains("private_helper"), "{out}");
         assert!(!out.contains("ghost_target"), "{out}");
@@ -1292,10 +1495,83 @@ mod tests {
     }
 
     #[test]
+    fn code_outline_explicit_depth_folds_deep_subdirectories() {
+        let dir = temp_dir("outline_depth");
+        fs::create_dir_all(dir.join("subpkg/nested")).unwrap();
+        fs::write(dir.join("root.rs"), "pub fn root_api() {}\n").unwrap();
+        fs::write(dir.join("subpkg/a.rs"), "pub fn a() {\n}\n").unwrap();
+        fs::write(dir.join("subpkg/nested/b.rs"), "pub struct Deep;\n").unwrap();
+        fs::write(dir.join("subpkg/nested/blob.bin"), [0u8, 1, 2]).unwrap();
+
+        let out = code_outline(dir.to_str().unwrap(), Some(1)).unwrap();
+        assert!(out.contains("root.rs (1L): pub fn root_api"), "{out}");
+        assert!(out.contains("subpkg/ (2 files, 3L)"), "{out}");
+        assert!(!out.contains("a.rs"), "{out}");
+        assert!(!out.contains("b.rs"), "{out}");
+        assert!(!out.contains("blob.bin"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_outline_auto_uses_depth_two_for_large_trees() {
+        let dir = temp_dir("outline_auto_depth");
+        fs::create_dir_all(dir.join("pkg/deep")).unwrap();
+        for i in 0..40 {
+            fs::write(
+                dir.join(format!("root_{}.rs", i)),
+                format!("pub fn root_fn_{}() {{}}\n", i),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("pkg/a.rs"), "pub fn pkg_a() {}\n").unwrap();
+        fs::write(dir.join("pkg/deep/b.rs"), "pub fn pkg_b() {}\n").unwrap();
+
+        let out = code_outline(dir.to_str().unwrap(), None).unwrap();
+        assert!(out.contains("root_0.rs (1L): pub fn root_fn_0"), "{out}");
+        assert!(out.contains("pkg/a.rs (1L): pub fn pkg_a"), "{out}");
+        assert!(out.contains("pkg/deep/ (1 files, 1L)"), "{out}");
+        assert!(!out.contains("pkg/deep/b.rs"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_cache_hits_and_invalidates_on_file_change() {
+        let dir = temp_dir("search_cache");
+        let file = dir.join("cache_file.rs");
+        fs::write(&file, "pub fn cache_alpha_target() -> u32 { 1 }\n").unwrap();
+
+        let out1 = code_search(dir.to_str().unwrap(), "cache_alpha_target").unwrap();
+        assert!(out1.contains("cache_alpha_target"), "{out1}");
+        let key = fs::canonicalize(&dir).unwrap();
+        {
+            let cache = fragment_cache().lock().unwrap();
+            assert!(cache.iter().any(|entry| entry.key == key), "cache entry missing");
+        }
+
+        let hits_before = CACHE_HITS.load(Ordering::SeqCst);
+        let out2 = code_search(dir.to_str().unwrap(), "cache_alpha_target").unwrap();
+        assert_eq!(out1, out2);
+        assert!(
+            CACHE_HITS.load(Ordering::SeqCst) > hits_before,
+            "second code_search did not hit cache"
+        );
+
+        fs::write(
+            &file,
+            "pub fn cache_beta_target() -> u32 { 2 }\ncache_beta_target();\n",
+        )
+        .unwrap();
+        let out3 = code_search(dir.to_str().unwrap(), "cache_beta_target").unwrap();
+        assert!(out3.contains("cache_beta_target"), "{out3}");
+        assert!(!out3.contains("cache_alpha_target"), "{out3}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn code_outline_large_file_saves_most_context() {
         let dom = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/obscura/dom.rs");
         let content = fs::read_to_string(&dom).unwrap();
-        let outline = code_outline(dom.to_str().unwrap()).unwrap();
+        let outline = code_outline(dom.to_str().unwrap(), None).unwrap();
         let ratio = outline.len() as f64 / content.len() as f64;
         let savings = 1.0 - ratio;
         assert!(savings >= 0.85, "savings={savings:.3}, ratio={ratio:.3}");

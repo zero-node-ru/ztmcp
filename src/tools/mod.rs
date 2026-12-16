@@ -55,12 +55,15 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             "git" => "Git: run_cmd { cmd: \"git status -s\" }".to_string(),
             "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
             "net" => "NET: web_fetch { url: String, query: String }".to_string(),
-            "fs" => "FS: code_outline { path: String }, code_search { path: String, query: String }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
+            "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
             other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs", other),
         },
         "code_outline" => {
             let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
-            crate::fs_rag::code_outline(&path)?
+            let depth = extract_field(args_str, "depth")
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| extract_usize(args_str, "depth"));
+            crate::fs_rag::code_outline(&path, depth)?
         }
         "code_search" => {
             let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
