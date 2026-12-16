@@ -1,5 +1,5 @@
 use super::dom::{parse_html, TextBlock};
-use super::js::{extract_embedded_data_from_arena, EmbeddedData};
+use super::js::{extract_embedded_data_from_arena, EmbeddedData, EmbeddedKind};
 use super::net::{HttpClient, NetConfig};
 use crate::rag::pipeline::{
     build_index_from_stream, HashingEmbedder, RagIndex, RankedChunk, StreamConfig,
@@ -47,7 +47,14 @@ impl ParsedPage {
             .map(TextBlock::render)
             .filter(|s| !s.trim().is_empty())
             .collect();
+        // JSON-LD mirrors article metadata that is already present in the DOM.
+        // Once real text blocks exist, feeding the raw `ld+json` dump into RAG
+        // only adds boilerplate (`@type`, `headline`, ...) to `<REP>`.
+        let has_text_blocks = !items.is_empty();
         for data in &self.embedded {
+            if has_text_blocks && data.kind == EmbeddedKind::JsonLd {
+                continue;
+            }
             let text = data.searchable_text();
             if !text.trim().is_empty() {
                 items.push(text);
@@ -472,6 +479,42 @@ mod tests {
         assert!(!answer.contains("cheap shoes"));
         assert!(!answer.contains("Copyright"));
         assert!(!answer.contains("display: none"));
+    }
+
+    #[test]
+    fn suppresses_json_ld_when_text_blocks_exist() {
+        let html = r#"
+        <html><head>
+          <script type="application/ld+json">
+            {"@type":"NewsArticle","headline":"JSON-LD headline","author":"Jane Doe"}
+          </script>
+        </head><body>
+          <article>
+            <h1>Wikimedia hardware costs</h1>
+            <p>Real article body about hardware and AI bot traffic.</p>
+          </article>
+        </body></html>
+        "#;
+        let page = parsed_from_html("https://example.test/article", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("Real article body"));
+        assert!(!joined.contains("JSON-LD headline"));
+        assert!(!joined.contains("@type"));
+        assert!(!joined.contains("NewsArticle"));
+    }
+
+    #[test]
+    fn keeps_json_ld_when_page_has_no_text_blocks() {
+        let html = r#"
+        <html><head>
+          <script type="application/ld+json">
+            {"@type":"NewsArticle","headline":"JSON-LD only headline"}
+          </script>
+        </head><body><div id="root"></div></body></html>
+        "#;
+        let page = parsed_from_html("https://example.test/spa", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("JSON-LD only headline"));
     }
 
     #[tokio::test]

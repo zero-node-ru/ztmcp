@@ -312,13 +312,23 @@ impl DomArena {
                     if !label.is_empty() {
                         out.push_str(&label);
                         if let Some(href) = href {
-                            out.push_str(&format!(" ({})", href));
+                            let lower = href.to_ascii_lowercase();
+                            // In-page anchors and service links (upvotes, user
+                            // profiles) are navigation, not content: keep the
+                            // label but do not leak the URL into the block.
+                            let is_anchor = lower.starts_with('#');
+                            let is_service =
+                                lower.contains("vote?id=") || lower.contains("user?id=");
+                            if !is_anchor && !is_service {
+                                out.push_str(&format!(" ({})", href));
+                            }
                         }
                         out.push(' ');
-                    } else if let Some(href) = href {
-                        out.push_str(&href);
-                        out.push(' ');
                     }
+                    // An empty link label (icon-only or card link) carries no
+                    // visible text; emitting its raw href would inject URL
+                    // paths such as `/ai-artificial-intelligence/...` into the
+                    // answer, so drop it entirely.
                     return;
                 }
                 for &child in &node.children {
@@ -818,6 +828,29 @@ mod tests {
         assert!(!joined.contains("advertisement"));
         assert!(!joined.contains("Sponsored noise"));
         assert!(!joined.contains("color: red"));
+    }
+
+    #[test]
+    fn skips_empty_link_labels_and_service_hrefs() {
+        let html = r##"
+        <html><body><main>
+          <p>Card title <a href="/ai-artificial-intelligence/1056834/openai"></a> continues here.</p>
+          <p>Story <a href="vote?id=50910147&amp;how=up">upvote</a> by
+             <a href="user?id=alice">alice</a> and <a href="#top">back to top</a>.</p>
+          <p>Real link <a href="https://example.com/doc">docs</a>.</p>
+        </main></body></html>
+        "##;
+        let joined = parse_html(html)
+            .extract_text_blocks()
+            .join("\n");
+        assert!(joined.contains("Card title"));
+        assert!(!joined.contains("/ai-artificial-intelligence/1056834/openai"));
+        assert!(!joined.contains("vote?id="));
+        assert!(!joined.contains("user?id="));
+        assert!(!joined.contains("(#top)"));
+        assert!(joined.contains("upvote"));
+        assert!(joined.contains("alice"));
+        assert!(joined.contains("docs (https://example.com/doc)"));
     }
 
     #[test]

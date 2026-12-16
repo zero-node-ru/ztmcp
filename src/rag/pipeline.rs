@@ -47,6 +47,29 @@ pub struct RagIndex {
     bm25: Bm25Index,
 }
 
+/// Markers that almost always signal navigation, aggregator chrome or legal
+/// boilerplate rather than the article body.
+const BOILERPLATE_MARKERS: &[&str] = &[
+    "view all stories",
+    "points by",
+    "vote?id=",
+    "user?id=",
+    "sign up for our newsletter",
+    "all rights reserved",
+];
+
+/// Soft demotion factor applied to BM25 scores of boilerplate chunks. The
+/// chunk is not removed (it may still contain a real headline), but it should
+/// not outrank clean article text for the same query.
+fn boilerplate_penalty(text: &str) -> f64 {
+    let lower = text.to_ascii_lowercase();
+    if BOILERPLATE_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        0.25
+    } else {
+        1.0
+    }
+}
+
 impl RagIndex {
     pub fn from_chunks(chunks: Vec<RagChunk>) -> Self {
         let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
@@ -79,7 +102,15 @@ impl RagIndex {
             return Vec::new();
         }
 
-        let bm25_ranked = self.bm25.search(query);
+        let mut bm25_ranked = self.bm25.search(query);
+        for (id, score) in bm25_ranked.iter_mut() {
+            *score *= boilerplate_penalty(&self.chunks[*id].text);
+        }
+        bm25_ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         let mut bm25_scores = vec![0.0f64; self.chunks.len()];
         for &(id, score) in &bm25_ranked {
             bm25_scores[id] = score;
@@ -359,6 +390,32 @@ mod tests {
             self.batches.fetch_add(1, Ordering::SeqCst);
             self.inner.embed_batch(texts)
         }
+    }
+
+    #[test]
+    fn demotes_boilerplate_chunks() {
+        assert_eq!(boilerplate_penalty("View all stories"), 0.25);
+        assert_eq!(boilerplate_penalty("Points by alice"), 0.25);
+        assert_eq!(boilerplate_penalty("upvote (vote?id=1)"), 0.25);
+        assert_eq!(boilerplate_penalty("normal article body"), 1.0);
+
+        let index = RagIndex::from_chunks(vec![
+            RagChunk {
+                id: 0,
+                text: "Rust browser extraction View all stories".to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 1,
+                text: "Rust browser extraction article body".to_string(),
+                embedding: None,
+            },
+        ]);
+        let ranked = index.rank("Rust browser extraction", None, 2, 60.0);
+        assert_eq!(ranked[0].id, 1);
+        let boilerplate = ranked.iter().find(|r| r.id == 0).unwrap();
+        let clean = ranked.iter().find(|r| r.id == 1).unwrap();
+        assert!(boilerplate.bm25_score < clean.bm25_score);
     }
 
     #[tokio::test]
