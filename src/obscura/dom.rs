@@ -172,7 +172,7 @@ impl DomArena {
     pub fn extract_blocks(&self) -> Vec<TextBlock> {
         let mut out = Vec::new();
         self.walk_node(self.root(), &mut out);
-        out
+        normalize_blocks(out)
     }
 
     /// Extract rendered text blocks ready for the RAG chunker.
@@ -313,7 +313,7 @@ impl DomArena {
                 }
                 if tag == "img" {
                     if let Some(alt) = self.attr(id, "alt") {
-                        out.push_str(alt);
+                        out.push_str(&decode_html_entities(alt));
                         out.push(' ');
                     }
                     return;
@@ -556,6 +556,67 @@ fn is_aggregator_metadata(text: &str) -> bool {
     markers.iter().filter(|marker| lower.contains(*marker)).count() >= 2
 }
 
+fn is_content_block(block: &TextBlock) -> bool {
+    matches!(
+        block.kind,
+        BlockKind::Paragraph | BlockKind::ListItem | BlockKind::Quote | BlockKind::Code
+    )
+}
+
+/// Wikipedia-style section edit links (`[ edit (…&action=edit…) ]`) are UI
+/// chrome: they carry no article text but otherwise sit between a heading and
+/// its body, which makes the heading look orphaned.
+fn is_edit_link_block(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.starts_with("[ edit") && lower.contains("action=edit")
+}
+
+/// Drop headings with no body and fold surviving headings into the following
+/// content block, so a heading never becomes a standalone RAG chunk.
+fn normalize_blocks(blocks: Vec<TextBlock>) -> Vec<TextBlock> {
+    let blocks: Vec<TextBlock> = blocks
+        .into_iter()
+        .filter(|block| {
+            !is_edit_link_block(&block.text) && !crate::rag::is_navigation_label(&block.text)
+        })
+        .collect();
+    let mut out: Vec<TextBlock> = Vec::with_capacity(blocks.len());
+    let mut iter = blocks.into_iter().peekable();
+    while let Some(block) = iter.next() {
+        if !matches!(block.kind, BlockKind::Heading(_)) {
+            out.push(block);
+            continue;
+        }
+        // A heading at the end of a container or right before another heading
+        // is an empty label, not content.
+        let Some(next) = iter.peek() else {
+            continue;
+        };
+        if !is_content_block(next) {
+            continue;
+        }
+        let heading = block.text.trim().to_string();
+        let body = iter.next().expect("peeked block");
+        let body_text = body.text.trim();
+        if body_text
+            .to_ascii_lowercase()
+            .starts_with(&heading.to_ascii_lowercase())
+        {
+            // The body already repeats the heading; keep the text, drop the
+            // duplicate label (e.g. `#### Procedural macros` + its definition).
+            out.push(body);
+            continue;
+        }
+        // Keep the body's own rendering (`- item`, `> quote`, code fences) so
+        // folding the heading in does not lose list/quote structure.
+        out.push(TextBlock {
+            kind: block.kind,
+            text: format!("{}\n{}", heading, body.render()),
+        });
+    }
+    out
+}
+
 fn is_block_tag(tag: &str) -> bool {
     is_heading(tag)
         || matches!(
@@ -664,6 +725,13 @@ fn decode_entity(entity: &str) -> Option<String> {
         "ndash" => Some("–".to_string()),
         "hellip" => Some("…".to_string()),
         "copy" => Some("©".to_string()),
+        "bull" => Some("•".to_string()),
+        "lsquo" | "rsquo" => Some("'".to_string()),
+        "ldquo" | "rdquo" => Some("\"".to_string()),
+        "trade" => Some("™".to_string()),
+        "reg" => Some("®".to_string()),
+        "deg" => Some("°".to_string()),
+        "euro" => Some("€".to_string()),
         _ => {
             if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
                 u32::from_str_radix(hex, 16)
@@ -1070,5 +1138,43 @@ mod tests {
     #[test]
     fn decodes_numeric_and_named_entities() {
         assert_eq!(decode_html_entities("A &lt; B &#x41; &#66; &amp; C"), "A < B A B & C");
+    }
+
+    #[test]
+    fn decodes_punctuation_entities_and_alt_text() {
+        let html = "<div><p>A &bull; B &rsquo;c&lsquo; &ldquo;q&rdquo; 5&deg; 10&euro; &trade; &reg; x&apos;y</p>\
+                    <img alt=\"company&apos;s &bull; logo\"></div>";
+        let joined = parse_html(html).extract_text_blocks().join("\n");
+        assert!(joined.contains("A • B 'c' \"q\" 5° 10€ ™ ® x'y"), "{joined}");
+        assert!(joined.contains("company's • logo"), "{joined}");
+        assert!(!joined.contains("&bull;"), "{joined}");
+        assert!(!joined.contains("&apos;"), "{joined}");
+    }
+
+    #[test]
+    fn drops_orphan_headings_and_merges_heading_with_body() {
+        let html = r#"
+        <div>
+          <h2>Only heading</h2>
+          <h3>Second heading</h3>
+          <p>Second heading starts the body text.</p>
+          <h2>Details</h2>
+          <p>Real paragraph with enough content to be kept.</p>
+          <h2>Lonely</h2>
+        </div>
+        "#;
+        let blocks = parse_html(html).extract_blocks();
+        let rendered: Vec<String> = blocks.iter().map(TextBlock::render).collect();
+        let joined = rendered.join("\n");
+
+        assert!(!joined.contains("Only heading"), "{joined}");
+        // The body repeats the heading, so the duplicate label is dropped.
+        assert!(!joined.contains("Second heading\n"), "{joined}");
+        assert!(joined.contains("Second heading starts the body text."), "{joined}");
+        // A heading with a real body survives, attached to that body.
+        assert!(joined.contains("## Details"), "{joined}");
+        assert!(joined.contains("Real paragraph with enough content to be kept."), "{joined}");
+        // Trailing heading without body is dropped.
+        assert!(!joined.contains("Lonely"), "{joined}");
     }
 }

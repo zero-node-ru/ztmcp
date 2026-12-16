@@ -63,7 +63,19 @@ const BOILERPLATE_MARKERS: &[&str] = &[
     "is a staff writer",
     "follow him on",
     "follow her on",
+    // Skip-links and navigation chrome.
+    "jump to content",
+    "skip to content",
+    "skip to main content",
+    "move to sidebar",
+    "toggle navigation",
 ];
+
+/// Short labels that are pure navigation are dropped from the ranking
+/// entirely: a demotion is not enough when the whole chunk is `Jump to content`.
+fn is_navigation_only_chunk(text: &str) -> bool {
+    super::is_navigation_label(text)
+}
 
 /// Soft demotion factor applied to BM25 scores of boilerplate chunks. The
 /// chunk is not removed (it may still contain a real headline), but it should
@@ -218,6 +230,9 @@ impl RagIndex {
             let Some(chunk) = self.chunks.get(id) else {
                 continue;
             };
+            if is_navigation_only_chunk(&chunk.text) {
+                continue;
+            }
             if is_duplicate_chunk(&chunk.text, &selected_texts) {
                 continue;
             }
@@ -574,6 +589,31 @@ mod tests {
         let bio = ranked.iter().find(|r| r.id == 0).unwrap();
         let article = ranked.iter().find(|r| r.id == 1).unwrap();
         assert!(bio.bm25_score < article.bm25_score);
+    }
+
+    #[test]
+    fn filters_navigation_only_chunks() {
+        let index = RagIndex::from_chunks(vec![
+            RagChunk {
+                id: 0,
+                text: "Jump to content".to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 1,
+                text: "Content Feed".to_string(),
+                embedding: None,
+            },
+            RagChunk {
+                id: 2,
+                text: "Rust content: the compiler and ownership model explained in detail."
+                    .to_string(),
+                embedding: None,
+            },
+        ]);
+        let ranked = index.rank("jump to content feed rust compiler", None, 3, 60.0);
+        assert!(ranked.iter().any(|r| r.id == 2));
+        assert!(ranked.iter().all(|r| r.id != 0 && r.id != 1), "{ranked:?}");
     }
 
     #[tokio::test]

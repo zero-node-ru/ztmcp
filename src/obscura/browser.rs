@@ -591,7 +591,8 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<String>(8);
         let stats = session.fetch_and_stream(&url, tx).await.unwrap();
-        assert_eq!(stats.blocks, 2);
+        // Heading and its paragraph are folded into one block.
+        assert_eq!(stats.blocks, 1);
         let mut streamed = Vec::new();
         while let Some(item) = rx.recv().await {
             streamed.push(item);

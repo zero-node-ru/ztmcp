@@ -21,6 +21,42 @@ pub use pipeline::{
 };
 pub use rrf::rrf_fuse;
 
+/// Pure navigation labels that carry no content. Shared by the DOM extractor
+/// (to drop the block) and the RAG ranker (to drop embedded/JS chunks).
+pub const NAVIGATION_LABELS: &[&str] = &[
+    "jump to content",
+    "skip to content",
+    "skip to main content",
+    "skip links",
+    "move to sidebar",
+    "toggle navigation",
+    "content feed",
+];
+
+/// Strip markdown/heading punctuation, collapse whitespace and lowercase.
+fn normalized_label(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '#' | '>' | '-' | '*' | '|' | ':' | '.' | '…'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// True when a short label is nothing but navigation chrome (`Jump to content`,
+/// `Content Feed`, `Skip to main content`, ...).
+pub fn is_navigation_label(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() >= 45 {
+        return false;
+    }
+    let normalized = normalized_label(trimmed);
+    NAVIGATION_LABELS
+        .iter()
+        .any(|phrase| normalized == *phrase)
+}
+
 /// Text extraction seam for Obscura's zero-copy DOM arena traversal.
 /// Future implementation will stream text nodes directly from the DOM arena
 /// without intermediate string allocations.
