@@ -95,6 +95,22 @@ cargo build --release --features "web-rag zero-text"
 ./target/release/ztmcp --mcp-server
 ```
 
+### Adaptive rep budget (`web-rag`)
+
+`web_fetch` picks its output budget from the page and query instead of a fixed
+top-5: compact pages get `5` chunks / `1500 B`, while heavy pages, large domains
+or multi-aspect queries get `9` chunks / `3000 B`. A per-host profile is cached
+in `.tmcp_tmp/domain_profiles.json` and the chosen mode is shown in the
+`web_fetch_zt` header as `budget=9/3000B`.
+
+| Variable | Effect |
+| :--- | :--- |
+| `ZTMCP_ADAPTIVE=0` | fixed legacy `top=5`, no byte cap (honest A/B) |
+| `ZTMCP_REP_BUDGET_BYTES=<N>` | override the byte cap |
+| `ZTMCP_PROFILE_PATH=<path>` | alternate domain-profile cache path |
+
+Rollback to the fixed top-5 checkpoint: `git reset --hard v0.3.0-fixed-top5`.
+
 ### Automated benchmark / smoke suite
 
 Runs all 4 test profiles, verifies the release build, and exercises `ztmcp --mcp-server` on a JSON-RPC stream including `LoopGuard` duplicate blocking and `>2KB` spill:

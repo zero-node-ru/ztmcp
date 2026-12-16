@@ -281,6 +281,7 @@ pub struct ZeroTextHarness {
     pending: Option<PendingTool>,
     last_action: Option<BasaltHookAction>,
     last_facts_text: String,
+    last_budget_label: Option<String>,
     discarded_tokens: usize,
 }
 
@@ -316,8 +317,14 @@ impl ZeroTextHarness {
             pending: None,
             last_action: None,
             last_facts_text: String::new(),
+            last_budget_label: None,
             discarded_tokens: 0,
         }
+    }
+
+    /// Budget marker of the last live `web_fetch`, e.g. `9/3000B`.
+    pub fn last_budget_label(&self) -> Option<&str> {
+        self.last_budget_label.as_deref()
     }
 
     pub fn encoder(&self) -> &Arc<dyn TokenEncoder> {
@@ -454,14 +461,15 @@ impl ZeroTextHarness {
         }]
     }
 
-    fn execute_binary_command(&self, cmd: &BinaryToolCommand) -> Result<String, String> {
+    fn execute_binary_command(&mut self, cmd: &BinaryToolCommand) -> Result<String, String> {
         match &cmd.kind {
             ToolCommandKind::WebFilterHtml { html, query } => {
                 let facts = run_obscura_html(html, query)?;
                 Ok(facts.join("\n"))
             }
             ToolCommandKind::WebFetch { url, query } => {
-                let facts = run_obscura_fetch(url, query)?;
+                let (facts, budget_label) = run_obscura_fetch(url, query)?;
+                self.last_budget_label = budget_label;
                 Ok(facts.join("\n"))
             }
             ToolCommandKind::LocalTool { command } => {
@@ -516,12 +524,19 @@ fn run_obscura_html(html: &str, query: &str) -> Result<Vec<String>, String> {
 }
 
 #[cfg(feature = "web-rag")]
-fn run_obscura_fetch(url: &str, query: &str) -> Result<Vec<String>, String> {
-    crate::obscura::browser::fetch_facts_blocking(url, query, 5)
+fn run_obscura_fetch(
+    url: &str,
+    query: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let out = crate::obscura::browser::fetch_facts_adaptive_blocking(url, query)?;
+    Ok((out.facts, Some(out.budget.label())))
 }
 
 #[cfg(not(feature = "web-rag"))]
-fn run_obscura_fetch(url: &str, query: &str) -> Result<Vec<String>, String> {
+fn run_obscura_fetch(
+    url: &str,
+    query: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
     let _ = (url, query);
     Err("web-rag feature is not enabled; Obscura fetch unavailable".to_string())
 }
@@ -632,12 +647,17 @@ pub(crate) fn run_live_web_fetch_zero_text_impl(
         ring_tokens,
         facts: facts.clone(),
     };
+    let budget_marker = harness
+        .last_budget_label()
+        .map(|label| format!(", budget={}", label))
+        .unwrap_or_default();
     let text = format!(
-        "web_fetch_zt {} (discarded_u32={}, fact_u32={}, ring_u32={}) query=\"{}\":\n{}",
+        "web_fetch_zt {} (discarded_u32={}, fact_u32={}, ring_u32={}{}) query=\"{}\":\n{}",
         url,
         telemetry.discarded_u32,
         telemetry.fact_u32,
         telemetry.ring_u32,
+        budget_marker,
         query,
         facts
     );

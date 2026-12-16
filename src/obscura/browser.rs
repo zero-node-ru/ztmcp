@@ -1,11 +1,13 @@
 use super::dom::{parse_html, TextBlock};
 use super::js::{extract_embedded_data_from_arena, EmbeddedData, EmbeddedKind};
 use super::net::{HttpClient, NetConfig};
+use super::profile::{host_of, DomainProfiles, DEFAULT_PROFILE_PATH};
 use crate::rag::pipeline::{
     build_index_from_stream, HashingEmbedder, RagIndex, RankedChunk, StreamConfig,
 };
-use crate::rag::{ArenaTextExtractor, ChunkEmbedder};
-use std::collections::BTreeMap;
+use crate::rag::{tokenize, ArenaTextExtractor, ChunkEmbedder};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -71,6 +73,154 @@ pub struct PageStats {
     pub blocks: usize,
     pub embedded: usize,
     pub truncated: bool,
+}
+
+impl PageStats {
+    pub fn from_page(page: &ParsedPage) -> Self {
+        Self {
+            final_url: page.final_url.clone(),
+            fetched_bytes: page.fetched_bytes,
+            blocks: page.blocks.len(),
+            embedded: page.embedded.len(),
+            truncated: page.truncated,
+        }
+    }
+}
+
+/// Output budget for a `web_fetch` rep: how many top chunks and how many raw
+/// bytes of clean facts may reach the model context.
+pub const BASE_MAX_CHUNKS: usize = 5;
+pub const BASE_MAX_BYTES: usize = 1500;
+pub const WIDE_MAX_CHUNKS: usize = 9;
+pub const WIDE_MAX_BYTES: usize = 3000;
+pub const ADAPTIVE_BLOCK_THRESHOLD: usize = 60;
+pub const ADAPTIVE_BYTES_THRESHOLD: usize = 150_000;
+pub const ADAPTIVE_TERM_THRESHOLD: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveBudget {
+    pub max_chunks: usize,
+    pub max_bytes: usize,
+}
+
+impl AdaptiveBudget {
+    pub const fn compact() -> Self {
+        Self {
+            max_chunks: BASE_MAX_CHUNKS,
+            max_bytes: BASE_MAX_BYTES,
+        }
+    }
+
+    pub const fn wide() -> Self {
+        Self {
+            max_chunks: WIDE_MAX_CHUNKS,
+            max_bytes: WIDE_MAX_BYTES,
+        }
+    }
+
+    /// Legacy fixed top-5 without a byte cap (`ZTMCP_ADAPTIVE=0`).
+    pub const fn fixed_top5() -> Self {
+        Self {
+            max_chunks: BASE_MAX_CHUNKS,
+            max_bytes: usize::MAX,
+        }
+    }
+
+    /// Pure budget decision: compact `5/1500B`, or wide `9/3000B` when the
+    /// page is block-rich/heavy, the query has >= 4 unique terms, or the host
+    /// profile already marks this domain as large.
+    pub fn select(
+        blocks: usize,
+        fetched_bytes: usize,
+        query_terms: usize,
+        domain_is_large: bool,
+        adaptive_enabled: bool,
+        rep_budget_bytes: Option<usize>,
+    ) -> Self {
+        let mut budget = if !adaptive_enabled {
+            Self::fixed_top5()
+        } else if blocks >= ADAPTIVE_BLOCK_THRESHOLD
+            || fetched_bytes >= ADAPTIVE_BYTES_THRESHOLD
+            || query_terms >= ADAPTIVE_TERM_THRESHOLD
+            || domain_is_large
+        {
+            Self::wide()
+        } else {
+            Self::compact()
+        };
+        if let Some(bytes) = rep_budget_bytes {
+            if bytes > 0 {
+                budget.max_bytes = bytes;
+            }
+        }
+        budget
+    }
+
+    /// Budget for one page, honouring `ZTMCP_ADAPTIVE` and
+    /// `ZTMCP_REP_BUDGET_BYTES`.
+    pub fn for_page(
+        blocks: usize,
+        fetched_bytes: usize,
+        query: &str,
+        domain_is_large: bool,
+    ) -> Self {
+        Self::select(
+            blocks,
+            fetched_bytes,
+            unique_query_terms(query),
+            domain_is_large,
+            adaptive_enabled_env(),
+            rep_budget_bytes_env(),
+        )
+    }
+
+    /// Short marker for the `web_fetch_zt` header, e.g. `9/3000B`.
+    pub fn label(&self) -> String {
+        if self.max_bytes == usize::MAX {
+            format!("{}/unbounded", self.max_chunks)
+        } else {
+            format!("{}/{}B", self.max_chunks, self.max_bytes)
+        }
+    }
+}
+
+pub fn unique_query_terms(query: &str) -> usize {
+    tokenize(query).into_iter().collect::<HashSet<_>>().len()
+}
+
+fn adaptive_enabled_env() -> bool {
+    match std::env::var("ZTMCP_ADAPTIVE") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn rep_budget_bytes_env() -> Option<usize> {
+    std::env::var("ZTMCP_REP_BUDGET_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|bytes| *bytes > 0)
+}
+
+fn profile_cache_path() -> PathBuf {
+    std::env::var("ZTMCP_PROFILE_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PROFILE_PATH))
+}
+
+/// Result of an adaptive `web_fetch`: clean facts, the chosen budget and the
+/// page stats used to update the domain profile.
+#[derive(Debug, Clone)]
+pub struct AdaptiveFacts {
+    pub facts: Vec<String>,
+    pub budget: AdaptiveBudget,
+    pub stats: PageStats,
+    pub item_count: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -216,12 +366,39 @@ impl BrowserSession {
 }
 
 /// Blocking helper used by the synchronous `<CMD>` tool dispatcher.
+/// Uses the adaptive rep budget and the per-host domain profile.
 pub fn fetch_and_filter_blocking(url: &str, query: &str) -> Result<String, String> {
     let url = url.to_string();
     let query = query.to_string();
     block_on(async move {
         let mut session = BrowserSession::new()?;
-        session.fetch_and_filter(&url, &query, 5).await
+        let page = session.fetch_page(&url).await?;
+        let path = profile_cache_path();
+        let host = host_of(&page.final_url);
+        let mut profiles = DomainProfiles::load(&path);
+        let budget = AdaptiveBudget::for_page(
+            page.blocks.len(),
+            page.fetched_bytes,
+            &query,
+            profiles.is_large(&host),
+        );
+        let (item_count, effective_query, ranked) =
+            rank_page_with_budget(&page, &query, budget, session.embedder.clone()).await?;
+        profiles.record(
+            &host,
+            page.fetched_bytes,
+            page.blocks.len(),
+            budget.max_chunks,
+            budget.max_bytes,
+        );
+        let _ = profiles.save(&path);
+        Ok(format_results(
+            &page,
+            item_count,
+            &effective_query,
+            &ranked,
+            Some(budget),
+        ))
     })?
 }
 
@@ -244,6 +421,19 @@ async fn rank_page(
     page: &ParsedPage,
     query: &str,
     top_k: usize,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<(usize, String, Vec<RankedChunk>), String> {
+    let budget = AdaptiveBudget {
+        max_chunks: top_k.max(1),
+        max_bytes: usize::MAX,
+    };
+    rank_page_with_budget(page, query, budget, embedder).await
+}
+
+async fn rank_page_with_budget(
+    page: &ParsedPage,
+    query: &str,
+    budget: AdaptiveBudget,
     embedder: Arc<dyn ChunkEmbedder>,
 ) -> Result<(usize, String, Vec<RankedChunk>), String> {
     let items = page.stream_items();
@@ -277,10 +467,23 @@ async fn rank_page(
         .embed_batch(&[effective_query.to_string()])?
         .into_iter()
         .next();
-    let top_k = top_k.max(1);
-    let mut ranked = index.rank(effective_query, query_embedding.as_deref(), top_k, 60.0);
+    let max_chunks = budget.max_chunks.max(1);
+    // Legacy fixed top-5 (`ZTMCP_ADAPTIVE=0`) keeps the old ordering exactly:
+    // no byte cap and no query-aspect novelty bonus (honest A/B).
+    let legacy_fixed = budget.max_chunks == BASE_MAX_CHUNKS && budget.max_bytes == usize::MAX;
+    let mut ranked = if legacy_fixed {
+        index.rank(effective_query, query_embedding.as_deref(), max_chunks, 60.0)
+    } else {
+        index.rank_with_budget(
+            effective_query,
+            query_embedding.as_deref(),
+            max_chunks,
+            budget.max_bytes,
+            60.0,
+        )
+    };
     if ranked.is_empty() {
-        ranked = fallback_top_chunks(&index, top_k);
+        ranked = fallback_top_chunks(&index, max_chunks);
     }
     Ok((item_count, effective_query.to_string(), ranked))
 }
@@ -292,7 +495,7 @@ pub async fn filter_page_with_embedder(
     embedder: Arc<dyn ChunkEmbedder>,
 ) -> Result<String, String> {
     let (item_count, effective_query, ranked) = rank_page(page, query, top_k, embedder).await?;
-    Ok(format_results(page, item_count, &effective_query, &ranked))
+    Ok(format_results(page, item_count, &effective_query, &ranked, None))
 }
 
 /// Return only the top-ranked clean chunk texts after in-RAM BM25+RRF filtering.
@@ -303,6 +506,17 @@ pub async fn filter_page_facts(
     embedder: Arc<dyn ChunkEmbedder>,
 ) -> Result<Vec<String>, String> {
     let (_, _, ranked) = rank_page(page, query, top_k, embedder).await?;
+    Ok(ranked.into_iter().map(|chunk| chunk.text).collect())
+}
+
+/// Adaptive variant: honour an explicit budget instead of a fixed `top_k`.
+pub async fn filter_page_facts_with_budget(
+    page: &ParsedPage,
+    query: &str,
+    budget: AdaptiveBudget,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<Vec<String>, String> {
+    let (_, _, ranked) = rank_page_with_budget(page, query, budget, embedder).await?;
     Ok(ranked.into_iter().map(|chunk| chunk.text).collect())
 }
 
@@ -355,6 +569,46 @@ pub fn fetch_facts_blocking(
     })?
 }
 
+/// Adaptive sync helper for the Zero-Text path: network fetch, per-host
+/// profile lookup, budget selection, ranking, then profile update.
+pub fn fetch_facts_adaptive_blocking(
+    url: &str,
+    query: &str,
+) -> Result<AdaptiveFacts, String> {
+    let url = url.to_string();
+    let query = query.to_string();
+    block_on(async move {
+        let mut session = BrowserSession::new()?;
+        let page = session.fetch_page(&url).await?;
+        let path = profile_cache_path();
+        let host = host_of(&page.final_url);
+        let mut profiles = DomainProfiles::load(&path);
+        let budget = AdaptiveBudget::for_page(
+            page.blocks.len(),
+            page.fetched_bytes,
+            &query,
+            profiles.is_large(&host),
+        );
+        let (item_count, _, ranked) =
+            rank_page_with_budget(&page, &query, budget, session.embedder.clone()).await?;
+        profiles.record(
+            &host,
+            page.fetched_bytes,
+            page.blocks.len(),
+            budget.max_chunks,
+            budget.max_bytes,
+        );
+        let _ = profiles.save(&path);
+        let stats = PageStats::from_page(&page);
+        Ok(AdaptiveFacts {
+            facts: ranked.into_iter().map(|chunk| chunk.text).collect(),
+            budget,
+            stats,
+            item_count,
+        })
+    })?
+}
+
 fn fallback_top_chunks(index: &RagIndex, top_k: usize) -> Vec<RankedChunk> {
     index
         .chunks()
@@ -375,13 +629,18 @@ fn format_results(
     item_count: usize,
     query: &str,
     ranked: &[RankedChunk],
+    budget: Option<AdaptiveBudget>,
 ) -> String {
+    let budget_suffix = budget
+        .map(|b| format!(", budget={}", b.label()))
+        .unwrap_or_default();
     let mut out = format!(
-        "web_fetch {} ({} bytes, {} text/js blocks, top={}) query=\"{}\":\n",
+        "web_fetch {} ({} bytes, {} text/js blocks, top={}{}) query=\"{}\":\n",
         page.final_url,
         page.fetched_bytes,
         item_count,
         ranked.len(),
+        budget_suffix,
         query
     );
     for (i, item) in ranked.iter().enumerate() {
@@ -448,6 +707,60 @@ mod tests {
             blocks,
             embedded,
         }
+    }
+
+    #[test]
+    fn adaptive_budget_selects_compact_and_wide() {
+        // Compact: <60 blocks, <150 KB, <4 query terms, host not marked large.
+        let compact = AdaptiveBudget::select(10, 50_000, 2, false, true, None);
+        assert_eq!(compact, AdaptiveBudget::compact());
+        assert_eq!(compact.label(), "5/1500B");
+
+        // Wide: any single trigger flips to 9/3000B.
+        assert_eq!(
+            AdaptiveBudget::select(60, 50_000, 2, false, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(
+            AdaptiveBudget::select(10, 150_000, 2, false, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(
+            AdaptiveBudget::select(10, 50_000, 4, false, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(
+            AdaptiveBudget::select(10, 50_000, 2, true, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(AdaptiveBudget::wide().label(), "9/3000B");
+
+        // ZTMCP_ADAPTIVE=0: fixed legacy top-5, no byte cap.
+        let fixed = AdaptiveBudget::select(200, 500_000, 8, true, false, None);
+        assert_eq!(fixed, AdaptiveBudget::fixed_top5());
+        assert_eq!(fixed.max_chunks, 5);
+        assert_eq!(fixed.max_bytes, usize::MAX);
+        assert_eq!(fixed.label(), "5/unbounded");
+
+        // ZTMCP_REP_BUDGET_BYTES override.
+        let capped = AdaptiveBudget::select(10, 50_000, 2, false, true, Some(800));
+        assert_eq!(
+            capped,
+            AdaptiveBudget {
+                max_chunks: 5,
+                max_bytes: 800
+            }
+        );
+    }
+
+    #[test]
+    fn query_terms_count_is_unique_and_lowercased() {
+        assert_eq!(unique_query_terms(""), 0);
+        assert_eq!(unique_query_terms("Rust rust RUST compiler"), 2);
+        assert_eq!(
+            unique_query_terms("ownership stack heap move borrow checker"),
+            6
+        );
     }
 
     #[tokio::test]

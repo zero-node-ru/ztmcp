@@ -171,7 +171,39 @@ impl RagIndex {
         top_k: usize,
         rrf_k: f64,
     ) -> Vec<RankedChunk> {
-        if self.chunks.is_empty() || top_k == 0 {
+        self.rank_impl(query, query_embedding, top_k, usize::MAX, rrf_k, false)
+    }
+
+    /// Query-aware ranking with an explicit rep budget and aspect coverage.
+    ///
+    /// Greedy selection over the RRF-fused candidates: each step applies a
+    /// light bonus to candidates that contain query tokens not yet covered by
+    /// already selected chunks, so multi-aspect queries (`ownership stack heap
+    /// move borrow checker`) are not monopolised by their first two words.
+    /// Selection stops at `max_chunks` chunks or when the next chunk would
+    /// exceed `max_bytes` (the first chunk is always allowed; pass
+    /// `usize::MAX` for no byte cap).
+    pub fn rank_with_budget(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        max_chunks: usize,
+        max_bytes: usize,
+        rrf_k: f64,
+    ) -> Vec<RankedChunk> {
+        self.rank_impl(query, query_embedding, max_chunks, max_bytes, rrf_k, true)
+    }
+
+    fn rank_impl(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        max_chunks: usize,
+        max_bytes: usize,
+        rrf_k: f64,
+        query_coverage: bool,
+    ) -> Vec<RankedChunk> {
+        if self.chunks.is_empty() || max_chunks == 0 {
             return Vec::new();
         }
 
@@ -224,17 +256,63 @@ impl RagIndex {
         }
 
         let fused = rrf_fuse(&fusion_inputs, rrf_k);
-        let mut selected = Vec::with_capacity(top_k);
+        let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut remaining: Vec<(usize, f64)> = fused
+            .into_iter()
+            .filter(|(id, _)| *id < self.chunks.len())
+            .collect();
+        let mut selected = Vec::with_capacity(max_chunks);
         let mut selected_texts: Vec<String> = Vec::new();
-        for (id, fusion_score) in fused {
-            let Some(chunk) = self.chunks.get(id) else {
-                continue;
-            };
-            if is_navigation_only_chunk(&chunk.text) {
-                continue;
+        let mut used_bytes = 0usize;
+        let has_byte_cap = max_bytes != usize::MAX;
+
+        while selected.len() < max_chunks && !remaining.is_empty() {
+            let mut best: Option<(usize, f64, f64, usize)> = None;
+            for (pos, &(id, fusion_score)) in remaining.iter().enumerate() {
+                let chunk = &self.chunks[id];
+                if is_navigation_only_chunk(&chunk.text) {
+                    continue;
+                }
+                if is_duplicate_chunk(&chunk.text, &selected_texts) {
+                    continue;
+                }
+                if has_byte_cap
+                    && !selected.is_empty()
+                    && used_bytes + chunk.text.len() > max_bytes
+                {
+                    continue;
+                }
+                let novel = if query_coverage {
+                    novel_query_terms(&chunk.text, &query_terms, &covered)
+                } else {
+                    0
+                };
+                let adjusted = fusion_score * (1.0 + QUERY_NOVELTY_BONUS * novel as f64);
+                let better = match best {
+                    None => true,
+                    Some((_, best_adj, best_fusion, best_id)) => {
+                        adjusted > best_adj
+                            || (adjusted == best_adj && fusion_score > best_fusion)
+                            || (adjusted == best_adj
+                                && fusion_score == best_fusion
+                                && id < best_id)
+                    }
+                };
+                if better {
+                    best = Some((pos, adjusted, fusion_score, id));
+                }
             }
-            if is_duplicate_chunk(&chunk.text, &selected_texts) {
-                continue;
+            let Some((pos, _, fusion_score, id)) = best else {
+                break;
+            };
+            remaining.remove(pos);
+            let chunk = &self.chunks[id];
+            used_bytes += chunk.text.len();
+            for token in tokenize(&chunk.text) {
+                if query_terms.contains(&token) {
+                    covered.insert(token);
+                }
             }
             selected_texts.push(normalize_for_dedup(&chunk.text));
             selected.push(RankedChunk {
@@ -244,12 +322,24 @@ impl RagIndex {
                 bm25_score: bm25_scores[id],
                 dense_score: dense_scores[id],
             });
-            if selected.len() == top_k {
-                break;
-            }
         }
         selected
     }
+}
+
+/// Light multiplicative bonus per freshly covered query token.
+const QUERY_NOVELTY_BONUS: f64 = 0.15;
+
+fn novel_query_terms(
+    text: &str,
+    query_terms: &HashSet<String>,
+    covered: &HashSet<String>,
+) -> usize {
+    tokenize(text)
+        .into_iter()
+        .filter(|token| query_terms.contains(token) && !covered.contains(token))
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// Deterministic pure-Rust hashing embedder used as an embedded fallback
@@ -614,6 +704,42 @@ mod tests {
         let ranked = index.rank("jump to content feed rust compiler", None, 3, 60.0);
         assert!(ranked.iter().any(|r| r.id == 2));
         assert!(ranked.iter().all(|r| r.id != 0 && r.id != 1), "{ranked:?}");
+    }
+
+    #[test]
+    fn rank_with_budget_covers_all_query_aspects() {
+        let chunk = |id: usize, text: &str| RagChunk {
+            id,
+            text: text.to_string(),
+            embedding: None,
+        };
+        let index = RagIndex::from_chunks(vec![
+            chunk(0, "ownership ownership ownership ownership ownership rules"),
+            chunk(1, "ownership and move semantics explained for the ownership model"),
+            chunk(2, "the stack stores values in order and is fast"),
+            chunk(3, "the heap is less organized and allocated at runtime"),
+            chunk(4, "a move invalidates the original variable binding"),
+            chunk(5, "the borrow checker enforces borrowing rules"),
+            chunk(6, "ownership ownership stack stack move move ownership"),
+        ]);
+        let query = "ownership stack heap move borrow checker";
+        let ranked = index.rank_with_budget(query, None, 5, usize::MAX, 60.0);
+        assert_eq!(ranked.len(), 5);
+        let joined = ranked
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        for term in query.split_whitespace() {
+            assert!(joined.contains(term), "missing aspect {term} in {joined}");
+        }
+
+        // Byte budget caps the selected chunks (the first chunk always fits).
+        let capped = index.rank_with_budget(query, None, 9, 120, 60.0);
+        assert!(!capped.is_empty());
+        let total: usize = capped.iter().map(|r| r.text.len()).sum();
+        assert!(total <= 120, "byte budget exceeded: {total}");
     }
 
     #[tokio::test]

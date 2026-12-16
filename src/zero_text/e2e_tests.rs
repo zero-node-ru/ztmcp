@@ -231,6 +231,7 @@ fn live_web_fetch_runs_through_shared_ring_buffer() {
     assert!(text.contains("discarded_u32="), "{text}");
     assert!(text.contains("fact_u32="), "{text}");
     assert!(text.contains("ring_u32="), "{text}");
+    assert!(text.contains("budget="), "{text}");
     assert!(text.contains("Solar Powered Sensor Review"), "{text}");
     assert!(text.contains("sunlight"), "{text}");
     assert!(!text.contains("menu noise"), "{text}");
