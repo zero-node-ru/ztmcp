@@ -16,11 +16,17 @@ pub struct NetConfig {
 
 impl Default for NetConfig {
     fn default() -> Self {
+        let default_max_body_bytes = 12 * 1024 * 1024;
+        let max_body_bytes = std::env::var("ZTMCP_MAX_BODY_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(default_max_body_bytes);
         Self {
             timeout: Duration::from_secs(20),
             connect_timeout: Duration::from_secs(8),
             max_redirects: 10,
-            max_body_bytes: 5 * 1024 * 1024,
+            max_body_bytes,
         }
     }
 }
