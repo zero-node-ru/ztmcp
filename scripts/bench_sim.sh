@@ -32,7 +32,7 @@ if [ ! -x "$BIN" ]; then
 fi
 
 echo
-echo "=== [bench] MCP JSON-RPC stream: LoopGuard + >2KB spill ==="
+echo "=== [bench] MCP JSON-RPC stream: LoopGuard + >3.2KB spill ==="
 python3 - "$BIN" "$TMP_DIR" <<'PY'
 import json
 import os
@@ -84,13 +84,13 @@ def reply_text(req_id):
     return responses[req_id]["result"]["content"][0]["text"]
 
 spill_reply = reply_text(2)
-assert "Output spilled" in spill_reply, "expected >2KB spill preview"
+assert "Output spilled" in spill_reply, "expected >3.2KB spill preview"
 assert ".tmcp_tmp" in spill_reply, "expected spill path in preview"
 spill_dir = os.path.join(tmp_dir, ".tmcp_tmp")
 assert os.path.isdir(spill_dir), "spill directory not created"
 spill_files = [os.path.join(spill_dir, f) for f in os.listdir(spill_dir)]
 assert spill_files, "no spill file written"
-assert any(os.path.getsize(p) > 2048 for p in spill_files), "spill file is not >2KB"
+assert any(os.path.getsize(p) > 3200 for p in spill_files), "spill file is not >3.2KB"
 
 dup_reply = reply_text(3)
 assert "LoopGuard blocked exact duplicate call" in dup_reply, f"LoopGuard failed: {dup_reply}"
@@ -101,7 +101,7 @@ assert "SYS:" in sys_reply, f"load_cat sys failed: {sys_reply}"
 net_reply = reply_text(5)
 assert "NET:" in net_reply, f"load_cat net failed: {net_reply}"
 
-print("MCP JSON-RPC OK: initialize, >2KB spill, LoopGuard duplicate block, load_cat sys/net")
+print("MCP JSON-RPC OK: initialize, >3.2KB spill, LoopGuard duplicate block, load_cat sys/net")
 PY
 echo "--- [ok] MCP JSON-RPC stream"
 

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".tmcp_tmp"];
 const TOP_K: usize = 6;
 const MAX_OUTPUT_BYTES: usize = 2800;
+const DEFINITION_BOOST: f64 = 1.35;
 const WINDOW_LINES: usize = 35;
 const MAX_BLOCK_LINES: usize = 45;
 const MAX_MAP_SYMBOLS: usize = 8;
@@ -218,10 +219,22 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
 
     let docs: Vec<String> = fragments.iter().map(|f| f.text.clone()).collect();
     let index = Bm25Index::new(&docs);
-    let ranked = index.search(query);
+    let mut ranked = index.search(query);
     if ranked.is_empty() {
         return Ok(format!("No code matches found for query: {}", query));
     }
+    for (idx, score) in ranked.iter_mut() {
+        if let Some(fragment) = fragments.get(*idx) {
+            if is_symbol_definition(&fragment.text) {
+                *score *= DEFINITION_BOOST;
+            }
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     let mut selected: Vec<(&Fragment, f64, HashSet<String>)> = Vec::new();
     let mut chosen_norms: HashSet<String> = HashSet::new();
@@ -251,6 +264,13 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     }
 
     Ok(format_search_results(&selected, MAX_OUTPUT_BYTES))
+}
+
+fn is_symbol_definition(text: &str) -> bool {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| classify_item(line.trim_start()).is_some())
+        .unwrap_or(false)
 }
 
 fn read_text_file(path: &Path) -> Result<String, String> {
@@ -1240,6 +1260,34 @@ mod tests {
         assert!(out.contains("needle"), "{out}");
         let entries = out.matches(" [bm25=").count();
         assert!(entries <= TOP_K, "entries={entries}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_ranks_definition_above_call_site() {
+        let dir = temp_dir("search_def_boost");
+        let defs = dir.join("defs.rs");
+        fs::write(
+            &defs,
+            "pub fn target_symbol() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let mut caller = String::from("pub fn caller() -> u32 {\n");
+        for _ in 0..39 {
+            caller.push_str("    filler();\n");
+        }
+        caller.push_str("    target_symbol();\n");
+        caller.push_str("    target_symbol();\n");
+        caller.push_str("    filler();\n");
+        caller.push_str("    filler();\n");
+        caller.push_str("    0\n}\n");
+        fs::write(dir.join("calls.rs"), caller).unwrap();
+
+        let out = code_search(dir.to_str().unwrap(), "target_symbol").unwrap();
+        let first_header = out.lines().next().unwrap_or("");
+        assert!(first_header.contains("defs.rs:1-3"), "{out}");
+        assert!(out.find("defs.rs:1-3") < out.find("calls.rs:36-46"), "{out}");
+        assert!(out.contains("pub fn target_symbol() -> u32"), "{out}");
         let _ = fs::remove_dir_all(&dir);
     }
 

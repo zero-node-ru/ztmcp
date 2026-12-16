@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
-const SPILL_THRESHOLD_BYTES: usize = 2048;
+const SPILL_THRESHOLD_BYTES: usize = 3200;
 
 pub struct LoopGuard {
     exact_history: HashSet<String>,
@@ -70,5 +70,36 @@ pub fn guard_output(output: &str) -> String {
         )
     } else {
         output.chars().take(SPILL_THRESHOLD_BYTES).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_output_keeps_up_to_3200_bytes_inline() {
+        let payload = "a".repeat(SPILL_THRESHOLD_BYTES);
+        let out = guard_output(&payload);
+        assert_eq!(out.len(), SPILL_THRESHOLD_BYTES);
+        assert!(!out.contains("Output spilled"), "unexpected spill: {out}");
+    }
+
+    #[test]
+    fn guard_output_spills_over_3200_bytes() {
+        let payload = "b".repeat(SPILL_THRESHOLD_BYTES + 1);
+        let out = guard_output(&payload);
+        assert!(out.contains("Output spilled (3201 bytes)"), "{out}");
+        assert!(out.contains("--- HEAD ---"), "{out}");
+        assert!(out.contains("--- TAIL ---"), "{out}");
+        let path = out
+            .lines()
+            .next()
+            .and_then(|line| line.split("-> ").nth(1))
+            .and_then(|rest| rest.split(" |").next())
+            .unwrap_or("");
+        if !path.is_empty() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
