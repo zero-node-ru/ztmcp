@@ -23,7 +23,7 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 
 ### 2.1. Prompt Footprint ("BIOS + Lazy Loading")
 Instead of dumping all tool schemas upfront, the system prompt contains only a minimal **Core BIOS (~260 tokens)** listing compact Rust-like enum signatures and two discovery primitives:
-- `load_cat { cat: String }` — dynamically injects compact signatures for a specific domain (`db`, `web`, `git`, `sys`, `net`).
+- `load_cat { cat: String }` — dynamically injects compact signatures for a specific domain (`db`, `web`, `git`, `sys`, `net`, `fs`, `mcp`, or `mcp:<server>` for an external stdio MCP server configured in `ZTMCP_MCP_CONFIG` / `.tmcp_tmp/mcp_servers.json`).
 - `load_skill { name: String }` — loads high-level multi-step playbooks/workflows on demand.
 
 ### 2.2. Wire Format (Tag-Based Stream Framing)

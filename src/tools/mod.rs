@@ -56,7 +56,15 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
             "net" => "NET: web_fetch { url: String, query: String }".to_string(),
             "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
-            other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs", other),
+            "mcp" => {
+                let list = crate::mcp_mux::list_mcp_servers()?;
+                format!(
+                    "{}\nUse load_cat {{ cat: \"mcp:<server>\" }} and mcp_call {{ server: String, tool: String, args: JsonObj, filter: String }}",
+                    list
+                )
+            }
+            cat if cat.starts_with("mcp:") => crate::mcp_mux::describe_mcp_server(&cat[4..])?,
+            other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs, mcp", other),
         },
         "code_outline" => {
             let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
@@ -69,6 +77,13 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
             let query = extract_field(args_str, "query").ok_or("Missing field: query")?;
             crate::fs_rag::code_search(&path, &query)?
+        }
+        "mcp_call" => {
+            let server = extract_string_field(args_str, "server").ok_or("Missing field: server")?;
+            let tool = extract_string_field(args_str, "tool").ok_or("Missing field: tool")?;
+            let args_json = extract_mcp_args(args_str)?;
+            let filter = extract_string_field(args_str, "filter");
+            crate::mcp_mux::call_mcp_tool(&server, &tool, &args_json, filter.as_deref())?
         }
         "load_skill" => {
             let skill = extract_field(args_str, "name").unwrap_or_default();
@@ -105,4 +120,198 @@ fn extract_field(args: &str, key: &str) -> Option<String> {
 fn extract_usize(args: &str, key: &str) -> Option<usize> {
     let rest = args[args.find(&format!("{}:", key))? + key.len() + 1..].trim_start();
     rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
+fn extract_string_field(args: &str, key: &str) -> Option<String> {
+    let raw = extract_raw_field(args, key)?;
+    let raw = raw.trim();
+    if raw.starts_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(raw) {
+            return Some(parsed);
+        }
+        return Some(raw.trim_matches('"').to_string());
+    }
+    Some(raw.to_string())
+}
+
+fn extract_mcp_args(args: &str) -> Result<String, String> {
+    match extract_raw_field(args, "args") {
+        None => Ok("{}".to_string()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok("{}".to_string());
+            }
+            if trimmed.starts_with('"') {
+                serde_json::from_str::<String>(trimmed)
+                    .map_err(|e| format!("Invalid MCP args string: {}", e))
+            } else {
+                Ok(normalize_compact_json(trimmed))
+            }
+        }
+    }
+}
+
+fn extract_raw_field(args: &str, key: &str) -> Option<String> {
+    let bytes = args.as_bytes();
+    let mut i = args.find('{')?;
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'}' {
+            return None;
+        }
+        let key_name: String;
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let unescaped = serde_json::from_str::<String>(&args[start..i])
+                .unwrap_or_else(|_| args[start + 1..i.saturating_sub(1)].to_string());
+            key_name = unescaped;
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && bytes[i] != b':'
+                && bytes[i] != b','
+                && bytes[i] != b'}'
+                && !bytes[i].is_ascii_whitespace()
+            {
+                i += 1;
+            }
+            key_name = args[start..i].trim().to_string();
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            while i < bytes.len() && bytes[i] != b',' && bytes[i] != b'}' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_start = i;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' if depth > 0 => depth -= 1,
+                b']' if depth > 0 => depth -= 1,
+                b',' if depth == 0 => break,
+                b'}' if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let raw = args[val_start..i].trim().to_string();
+        if key_name == key {
+            return Some(raw);
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+}
+
+fn normalize_compact_json(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim().chars().collect();
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut prev_significant: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            prev_significant = Some(c);
+            i += 1;
+            continue;
+        }
+        if (c.is_ascii_alphabetic() || c == '_')
+            && matches!(prev_significant, Some('{') | Some(','))
+        {
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-')
+            {
+                j += 1;
+            }
+            let mut k = j;
+            while k < chars.len() && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < chars.len() && chars[k] == ':' {
+                out.push('"');
+                for ch in &chars[i..j] {
+                    out.push(*ch);
+                }
+                out.push('"');
+                prev_significant = Some('"');
+                i = j;
+                continue;
+            }
+        }
+        if !c.is_whitespace() {
+            prev_significant = Some(c);
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }

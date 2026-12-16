@@ -15,7 +15,7 @@ Core BIOS Commands (~260 tokens):
 - run_cmd { cmd: String }
 - spawn_task { cmd: String } -> returns task_id for long jobs
 - task_status { id: String } -> checks async task output
-- load_cat { cat: String } -> loads domain tools: "db", "web", "git", "sys", "net", "fs" (lazy)
+- load_cat { cat: String } -> loads domain tools: "db", "web", "git", "sys", "net", "fs", "mcp" (lazy)
 - load_skill { name: String } -> loads multi-step workflow playbook
 
 Protocol Rules:

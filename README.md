@@ -13,7 +13,7 @@ Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON 
 
 | Level | Feature flag | What is implemented | Key modules |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 — Core MVP (`v0.1.0`)** | default (no features) | `<CMD>/<REP>/<DONE>` protocol, ~260-token BIOS prompt, dual CLI/`--mcp-server` entrypoint, 4-layer `LoopGuard`, `>3.2 KB` spill to `.tmcp_tmp/`, async `TaskManager`, `load_cat` for `db/web/git/sys/net` | `src/main.rs`, `protocol.rs`, `guard.rs`, `worker.rs`, `tools/mod.rs` |
+| **Tier 1 — Core MVP (`v0.1.0`)** | default (no features) | `<CMD>/<REP>/<DONE>` protocol, ~260-token BIOS prompt, dual CLI/`--mcp-server` entrypoint, 4-layer `LoopGuard`, `>3.2 KB` spill to `.tmcp_tmp/`, async `TaskManager`, `load_cat` for `db/web/git/sys/net/fs/mcp`, lazy stdio MCP multiplexer, in-RAM BM25 web/code filtering | `src/main.rs`, `protocol.rs`, `guard.rs`, `worker.rs`, `tools/mod.rs`, `mcp_mux/mod.rs`, `fs_rag/mod.rs` |
 | **Obscura + RAG (`v0.2.0`)** | `web-rag` | Lean embedded browser core (no `obscura-cli`, no CDP): async `reqwest` net with browser UA/timeouts/redirects/streaming bytes, pure-Rust DOM arena parser removing `script/style/nav/footer/svg/ads`, embedded JSON state extractor (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const`), RAM cookie/session state, `tokio::sync::mpsc` stream into pure-Rust chunker + BM25 + Reciprocal Rank Fusion, injectable `ChunkEmbedder` seam for `bge-m3` (`HashingEmbedder` fallback) | `src/obscura/{net,dom,js,browser}.rs`, `src/rag/{chunker,bm25,rrf,pipeline}.rs` |
 | **Tier 2 Zero-Text scaffold (`v0.3.0`)** | `zero-text` | Control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` and spoiler headers `[WEB]`, `[FS]`, `[DB]`, `[SYS]`; pure-Rust lock-free MPMC `SharedRingBuffer` of raw `u32` tokens with atomic `head`/`tail`, per-cell sequence numbers and cache-line padding (no `unsafe`, no heavy deps); `KvRollbackPoint { pos_start, recurrent_state_hash }`; speculative-decoding interception state machine (`PauseAndSnapshot` → `ExecuteTool` → `RollbackAndInject`); `ZeroTextHarness` + `TokenEncoder` seam (`ByteFallbackEncoder`, native Basalt/Strata tokenizer interface); `DeltaNetStateSnapshot` and `BasaltHookAction::RollbackAndPrefill`; C ABI header `include/ztmcp_zero_text.h` with `#[repr(C)]` FFI for the C++ sampler hook | `src/zero_text/{mod,harness,ffi}.rs`, `include/ztmcp_zero_text.h` |
 
@@ -111,6 +111,25 @@ in `.tmcp_tmp/domain_profiles.json` and the chosen mode is shown in the
 
 Rollback to the fixed top-5 checkpoint: `git reset --hard v0.3.0-fixed-top5`.
 
+### Universal stdio MCP multiplexer (all profiles)
+
+Point ztMCP at a JSON config (`ZTMCP_MCP_CONFIG`, default
+`.tmcp_tmp/mcp_servers.json`) using either `mcpServers` or OpenCode's `mcp`
+root key:
+
+```json
+{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."],"env":{}}}}
+```
+
+External servers spawn lazily on first use and their schemas are compressed into
+one-line signatures. Large tool responses are filtered in RAM with BM25:
+
+```text
+load_cat { cat: "mcp" }
+load_cat { cat: "mcp:filesystem" }
+mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", pattern: "*.rs" }, filter: "guard output" }
+```
+
 ### Automated benchmark / smoke suite
 
 Runs all 4 test profiles, verifies the release build, and exercises `ztmcp --mcp-server` on a JSON-RPC stream including `LoopGuard` duplicate blocking and `>3.2KB` spill:
@@ -128,7 +147,8 @@ Runs all 4 test profiles, verifies the release build, and exercises `ztmcp --mcp
   - **Universal MCP Bridge (`ztmcp --mcp-server`):** Exposes a single lightweight `tmcp_exec` tool over standard MCP `stdio` transport for Cursor, Claude Desktop, and VS Code.
 - **4-Layer `LoopGuard`:** Blocks exact duplicate calls, `A -> B -> A -> B` oscillations, and trips a circuit breaker after 3 consecutive errors.
 - **`>3.2 KB` Context Overflow Guard:** Automatically spills large command outputs into `.tmcp_tmp/` and returns a concise head/tail preview so the agent never blows its context window.
-- **Lazy Domain Categories (`load_cat`):** `db`, `web`, `git`, `sys`, `net`.
+- **Lazy Domain Categories (`load_cat`):** `db`, `web`, `git`, `sys`, `net`, `fs`, `mcp` (external stdio servers via `mcp:<server>`).
+- **Universal MCP Multiplexer:** Lazy stdio child processes, JSON-schema compression into one-line signatures, and optional BM25 RAM filtering for responses over 1500 B.
 - **Async Background Workers (`tokio`):** Non-blocking execution via `spawn_task` and `task_status`.
 
 ---

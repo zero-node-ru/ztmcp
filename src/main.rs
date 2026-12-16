@@ -6,6 +6,7 @@ mod protocol;
 #[cfg(feature = "web-rag")]
 mod rag;
 mod fs_rag;
+mod mcp_mux;
 mod tools;
 mod worker;
 #[cfg(feature = "zero-text")]
