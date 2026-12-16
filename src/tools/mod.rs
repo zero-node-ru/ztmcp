@@ -55,8 +55,18 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             "git" => "Git: run_cmd { cmd: \"git status -s\" }".to_string(),
             "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
             "net" => "NET: web_fetch { url: String, query: String }".to_string(),
-            other => format!("Unknown category '{}'. Available: db, web, git, sys, net", other),
+            "fs" => "FS: code_outline { path: String }, code_search { path: String, query: String }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
+            other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs", other),
         },
+        "code_outline" => {
+            let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
+            crate::fs_rag::code_outline(&path)?
+        }
+        "code_search" => {
+            let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
+            let query = extract_field(args_str, "query").ok_or("Missing field: query")?;
+            crate::fs_rag::code_search(&path, &query)?
+        }
         "load_skill" => {
             let skill = extract_field(args_str, "name").unwrap_or_default();
             format!("Skill '{}' loaded: 1) inspect 2) minimal diff 3) verify.", skill)

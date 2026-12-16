@@ -1,9 +1,11 @@
+mod bm25;
 mod guard;
 #[cfg(feature = "web-rag")]
 mod obscura;
 mod protocol;
 #[cfg(feature = "web-rag")]
 mod rag;
+mod fs_rag;
 mod tools;
 mod worker;
 #[cfg(feature = "zero-text")]

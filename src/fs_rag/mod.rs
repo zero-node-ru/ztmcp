@@ -1,0 +1,1255 @@
+//! In-RAM source code outline and BM25 search (Tier 1, all feature profiles).
+//!
+//! Pure Rust, no external parser or C dependencies: a line-oriented skeleton
+//! extractor for common languages plus a compact lexical code search built on
+//! the shared `crate::bm25::Bm25Index`.
+
+use crate::bm25::{tokenize, Bm25Index};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".tmcp_tmp"];
+const TOP_K: usize = 6;
+const MAX_OUTPUT_BYTES: usize = 2800;
+const WINDOW_LINES: usize = 35;
+const MAX_BLOCK_LINES: usize = 45;
+const MAX_MAP_SYMBOLS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    Rust,
+    Python,
+    Brace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Fn,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Mod,
+    Class,
+    Def,
+    Function,
+    Func,
+    Interface,
+    Directive,
+    CfgTest,
+}
+
+impl ItemKind {
+    fn label(self) -> &'static str {
+        match self {
+            ItemKind::Fn => "fn",
+            ItemKind::Struct => "struct",
+            ItemKind::Enum => "enum",
+            ItemKind::Trait => "trait",
+            ItemKind::Impl => "impl",
+            ItemKind::Mod => "mod",
+            ItemKind::Class => "class",
+            ItemKind::Def => "def",
+            ItemKind::Function => "function",
+            ItemKind::Func => "func",
+            ItemKind::Interface => "interface",
+            ItemKind::Directive => "directive",
+            ItemKind::CfgTest => "cfg-test",
+        }
+    }
+
+    fn is_semantic_block(self) -> bool {
+        matches!(
+            self,
+            ItemKind::Fn
+                | ItemKind::Struct
+                | ItemKind::Enum
+                | ItemKind::Trait
+                | ItemKind::Class
+                | ItemKind::Def
+                | ItemKind::Function
+                | ItemKind::Func
+                | ItemKind::Interface
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OutlineEntry {
+    start: usize,
+    end: usize,
+    signature: String,
+    kind: ItemKind,
+    public: bool,
+    indent: usize,
+    name: Option<String>,
+    syntax: Syntax,
+}
+
+#[derive(Debug, Clone)]
+struct WalkedFile {
+    full: PathBuf,
+    display: String,
+}
+
+#[derive(Debug, Clone)]
+struct Fragment {
+    path: String,
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// Extract a compact structural outline of a source file or directory tree.
+pub fn code_outline(path: &str) -> Result<String, String> {
+    let raw = if path.trim().is_empty() { "." } else { path.trim() };
+    let target = Path::new(raw);
+    let meta = fs::symlink_metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
+    if meta.is_dir() {
+        let mut files = Vec::new();
+        collect_files(target, target, raw, &mut files)?;
+        files.sort_by(|a, b| a.display.cmp(&b.display));
+        let mut out = format!("# outline {} ({} files)\n", normalize_display(raw), files.len());
+        for wf in files {
+            let bytes = match fs::read(&wf.full) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let content = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let syntax = syntax_for_path(&wf.full, &content);
+            let entries = parse_outline(&content, syntax);
+            let line_count = content.lines().count();
+            let mut symbols = Vec::new();
+            let mut extra = 0usize;
+            for entry in &entries {
+                if let Some(sym) = symbol_summary(entry) {
+                    if symbols.len() < MAX_MAP_SYMBOLS {
+                        symbols.push(sym);
+                    } else {
+                        extra += 1;
+                    }
+                }
+            }
+            if symbols.is_empty() {
+                out.push_str(&format!("{} ({}L)\n", wf.display, line_count));
+            } else {
+                let mut line = format!("{} ({}L): {}", wf.display, line_count, symbols.join(", "));
+                if extra > 0 {
+                    line.push_str(&format!(" (+{} more)", extra));
+                }
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    } else if meta.is_file() {
+        let content = read_text_file(target)?;
+        let syntax = syntax_for_path(target, &content);
+        let entries = parse_outline(&content, syntax);
+        let lines = content.lines().count();
+        let mut out = format!(
+            "# outline {} ({} lines, {} items)\n",
+            normalize_display(raw),
+            lines,
+            entries.len()
+        );
+        for entry in &entries {
+            out.push_str(&format!(
+                "L{}-L{} {}\n",
+                entry.start, entry.end, entry.signature
+            ));
+        }
+        Ok(out)
+    } else {
+        Err(format!("Unsupported path: {}", raw))
+    }
+}
+
+/// Search source files for semantically coherent code blocks with BM25.
+pub fn code_search(path: &str, query: &str) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Missing field: query".to_string());
+    }
+    let raw = if path.trim().is_empty() { "." } else { path.trim() };
+    let target = Path::new(raw);
+    let meta = fs::symlink_metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
+    let mut fragments = Vec::new();
+
+    if meta.is_file() {
+        let content = read_text_file(target)?;
+        let syntax = syntax_for_path(target, &content);
+        let display = normalize_display(raw);
+        fragments.extend(collect_file_fragments(&content, &display, syntax));
+    } else if meta.is_dir() {
+        let mut files = Vec::new();
+        collect_files(target, target, raw, &mut files)?;
+        files.sort_by(|a, b| a.display.cmp(&b.display));
+        for wf in files {
+            let bytes = match fs::read(&wf.full) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let content = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let syntax = syntax_for_path(&wf.full, &content);
+            fragments.extend(collect_file_fragments(&content, &wf.display, syntax));
+        }
+    } else {
+        return Err(format!("Unsupported path: {}", raw));
+    }
+
+    fragments = deduplicate_fragments(fragments);
+    if fragments.is_empty() {
+        return Ok("No code matches found.".to_string());
+    }
+
+    let docs: Vec<String> = fragments.iter().map(|f| f.text.clone()).collect();
+    let index = Bm25Index::new(&docs);
+    let ranked = index.search(query);
+    if ranked.is_empty() {
+        return Ok(format!("No code matches found for query: {}", query));
+    }
+
+    let mut selected: Vec<(&Fragment, f64, HashSet<String>)> = Vec::new();
+    let mut chosen_norms: HashSet<String> = HashSet::new();
+    for (idx, score) in ranked {
+        if selected.len() >= TOP_K {
+            break;
+        }
+        let Some(fragment) = fragments.get(idx) else {
+            continue;
+        };
+        let norm = normalize_code(&fragment.text);
+        if norm.is_empty() || chosen_norms.contains(&norm) {
+            continue;
+        }
+        if selected.iter().any(|(other, _, _)| {
+            other.path == fragment.path
+                && overlap_ratio(other.start, other.end, fragment.start, fragment.end) >= 0.5
+        }) {
+            continue;
+        }
+        let toks: HashSet<String> = tokenize(&fragment.text).into_iter().collect();
+        if selected.iter().any(|(_, _, prev)| jaccard(&toks, prev) >= 0.85) {
+            continue;
+        }
+        chosen_norms.insert(norm);
+        selected.push((fragment, score, toks));
+    }
+
+    Ok(format_search_results(&selected, MAX_OUTPUT_BYTES))
+}
+
+fn read_text_file(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    if bytes.contains(&0) {
+        return Err(format!("{}: binary file", path.display()));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{}: not valid UTF-8 text", path.display()))
+}
+
+fn normalize_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if stripped.is_empty() {
+        ".".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn join_display(base: &str, rel: &Path) -> String {
+    let base = base.trim();
+    if base.is_empty() || base == "." || base == "./" {
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        format!(
+            "{}/{}",
+            base.trim_end_matches(['/', '\\']),
+            rel.to_string_lossy().replace('\\', "/")
+        )
+    }
+}
+
+fn collect_files(
+    root: &Path,
+    current: &Path,
+    base: &str,
+    out: &mut Vec<WalkedFile>,
+) -> Result<(), String> {
+    let read_dir = fs::read_dir(current).map_err(|e| format!("{}: {}", current.display(), e))?;
+    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if file_type.is_dir() {
+            if IGNORED_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            collect_files(root, &entry.path(), base, out)?;
+        } else if file_type.is_file() {
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(&entry.path())
+                .to_path_buf();
+            out.push(WalkedFile {
+                full: entry.path(),
+                display: join_display(base, &rel),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn syntax_for_path(path: &Path, content: &str) -> Syntax {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "rs" => return Syntax::Rust,
+            "py" | "pyi" => return Syntax::Python,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "java" | "kt" | "kts"
+            | "js" | "jsx" | "ts" | "tsx" | "go" | "cs" | "swift" | "php" | "scala" => {
+                return Syntax::Brace
+            }
+            _ => {}
+        }
+    }
+    if content.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with("def ") || t.starts_with("async def ")
+    }) {
+        Syntax::Python
+    } else {
+        Syntax::Brace
+    }
+}
+
+fn parse_outline(content: &str, syntax: Syntax) -> Vec<OutlineEntry> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        let indent = raw.len() - trimmed.len();
+        if is_cfg_test(trimmed) {
+            entries.push(OutlineEntry {
+                start: i + 1,
+                end: i + 1,
+                signature: collapse_ws(trimmed),
+                kind: ItemKind::CfgTest,
+                public: false,
+                indent,
+                name: None,
+                syntax,
+            });
+            i += 1;
+            continue;
+        }
+        if classify_directive(trimmed).is_some() {
+            let end = directive_end(&lines, i);
+            let joined = lines[i..=end]
+                .iter()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            entries.push(OutlineEntry {
+                start: i + 1,
+                end: end + 1,
+                signature: collapse_ws(&joined),
+                kind: ItemKind::Directive,
+                public: false,
+                indent,
+                name: None,
+                syntax,
+            });
+            i = end + 1;
+            continue;
+        }
+        if let Some((kind, public, name)) = classify_item(trimmed) {
+            let (signature, end_line) = extract_item_signature(&lines, i, kind, syntax, indent);
+            entries.push(OutlineEntry {
+                start: i + 1,
+                end: end_line,
+                signature,
+                kind,
+                public,
+                indent,
+                name,
+                syntax,
+            });
+        }
+        i += 1;
+    }
+    entries
+}
+
+fn is_cfg_test(trimmed: &str) -> bool {
+    trimmed.starts_with("#[cfg(") && trimmed.contains("test")
+}
+
+fn classify_directive(trimmed: &str) -> Option<ItemKind> {
+    if trimmed.starts_with("#include") {
+        return Some(ItemKind::Directive);
+    }
+    let (rest, _) = strip_modifiers(trimmed);
+    if keyword_after(rest, "use").is_some()
+        || keyword_after(rest, "import").is_some()
+        || (rest.starts_with("from ") && rest.contains(" import"))
+    {
+        return Some(ItemKind::Directive);
+    }
+    if keyword_after(rest, "mod").is_some() && trimmed.contains(';') && !trimmed.contains('{') {
+        return Some(ItemKind::Directive);
+    }
+    None
+}
+
+fn directive_end(lines: &[&str], start: usize) -> usize {
+    let first = lines[start].trim();
+    if first.contains(';') {
+        return start;
+    }
+    let rust_use = first.starts_with("use ")
+        || first.starts_with("pub use ")
+        || first.contains(" use ");
+    let js_import = first.starts_with("import")
+        && (first.contains('{') || first.trim_end().ends_with(','));
+    let py_from = first.starts_with("from ") && first.contains('(');
+    if rust_use || js_import || py_from {
+        let limit = (start + 20).min(lines.len());
+        for (k, line) in lines.iter().enumerate().take(limit).skip(start + 1) {
+            if (rust_use || js_import) && line.contains(';') {
+                return k;
+            }
+            if py_from && line.contains(')') {
+                return k;
+            }
+        }
+    }
+    start
+}
+
+fn strip_prefix_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(word)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    let first = rest.chars().next()?;
+    if first.is_whitespace() {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn strip_pub<'a>(s: &'a str) -> Option<&'a str> {
+    let rest = s.strip_prefix("pub")?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    let first = rest.chars().next()?;
+    if first.is_whitespace() {
+        return Some(rest.trim_start());
+    }
+    if first == '(' {
+        let close = rest.find(')')?;
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some(after);
+        }
+        if after.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+            return Some(after.trim_start());
+        }
+    }
+    None
+}
+
+fn strip_modifiers(mut s: &str) -> (&str, bool) {
+    const MODIFIERS: &[&str] = &[
+        "async",
+        "unsafe",
+        "const",
+        "default",
+        "export",
+        "public",
+        "private",
+        "protected",
+        "static",
+        "final",
+        "abstract",
+        "open",
+        "data",
+        "sealed",
+        "inline",
+        "override",
+        "suspend",
+        "readonly",
+        "declare",
+        "virtual",
+    ];
+    let mut public = false;
+    loop {
+        if let Some(rest) = strip_pub(s) {
+            public = true;
+            s = rest;
+            continue;
+        }
+        let mut progressed = false;
+        for modifier in MODIFIERS {
+            if let Some(rest) = strip_prefix_word(s, modifier) {
+                s = rest;
+                progressed = true;
+                break;
+            }
+        }
+        if progressed {
+            continue;
+        }
+        if let Some(rest) = strip_prefix_word(s, "extern") {
+            let t = rest.trim_start();
+            if let Some(stripped) = t.strip_prefix('"') {
+                if let Some(end) = stripped.find('"') {
+                    s = stripped[end + 1..].trim_start();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    (s, public)
+}
+
+fn keyword_after<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(keyword)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    let first = rest.chars().next()?;
+    let boundary = first.is_whitespace()
+        || (keyword == "impl" && first == '<')
+        || (keyword == "function" && first == '*')
+        || (keyword == "fn" && first == '(');
+    if boundary {
+        Some(rest.trim_start().trim_start_matches('*').trim_start())
+    } else {
+        None
+    }
+}
+
+fn take_ident(s: &str) -> Option<String> {
+    let name: String = s
+        .trim_start_matches('*')
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn classify_item(trimmed: &str) -> Option<(ItemKind, bool, Option<String>)> {
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    let (rest, public) = strip_modifiers(trimmed);
+    let rest = rest.trim_start();
+    let patterns: &[(&str, ItemKind)] = &[
+        ("fn", ItemKind::Fn),
+        ("def", ItemKind::Def),
+        ("function", ItemKind::Function),
+        ("func", ItemKind::Func),
+        ("struct", ItemKind::Struct),
+        ("enum", ItemKind::Enum),
+        ("trait", ItemKind::Trait),
+        ("impl", ItemKind::Impl),
+        ("mod", ItemKind::Mod),
+        ("class", ItemKind::Class),
+        ("interface", ItemKind::Interface),
+    ];
+    for (keyword, kind) in patterns {
+        if let Some(after) = keyword_after(rest, keyword) {
+            let name = if *kind == ItemKind::Impl {
+                None
+            } else {
+                take_ident(after)
+            };
+            return Some((*kind, public, name));
+        }
+    }
+    None
+}
+
+fn extract_item_signature(
+    lines: &[&str],
+    start: usize,
+    kind: ItemKind,
+    syntax: Syntax,
+    indent: usize,
+) -> (String, usize) {
+    let python_style = kind == ItemKind::Def
+        || (kind == ItemKind::Class
+            && (syntax == Syntax::Python || looks_like_python_class(lines[start])));
+    if python_style {
+        let mut parts: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+        let mut sig_end = start;
+        let mut found_colon = false;
+        for (k, line) in lines.iter().enumerate().take((start + 12).min(lines.len())).skip(start) {
+            let trimmed = line.trim();
+            if let Some(pos) = find_python_colon(trimmed, &mut depth) {
+                parts.push(trimmed[..pos].trim_end().to_string());
+                sig_end = k;
+                found_colon = true;
+                break;
+            }
+            parts.push(trimmed.to_string());
+        }
+        let signature = if parts.is_empty() {
+            lines[start].trim().to_string()
+        } else {
+            collapse_ws(&parts.join(" "))
+        };
+        let end = if found_colon {
+            python_block_end(lines, start, indent) + 1
+        } else {
+            sig_end + 1
+        };
+        return (signature, end);
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut sig_end = start;
+    let mut terminator: Option<char> = None;
+    let limit = (start + 12).min(lines.len());
+    for (k, line) in lines.iter().enumerate().take(limit).skip(start) {
+        if let Some((pos, ch)) = find_brace_or_semi(line) {
+            parts.push(line[..pos].trim().to_string());
+            sig_end = k;
+            terminator = Some(ch);
+            break;
+        }
+        parts.push(line.trim().to_string());
+    }
+    let signature = collapse_ws(&parts.join(" "));
+    let end_line = if terminator == Some('{') {
+        find_block_end(lines, start, sig_end) + 1
+    } else {
+        sig_end + 1
+    };
+    (signature, end_line)
+}
+
+fn looks_like_python_class(line: &str) -> bool {
+    let t = line.trim_end();
+    t.ends_with(':') && !t.contains('{')
+}
+
+fn find_python_colon(line: &str, depth: &mut i32) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => *depth += 1,
+            b')' | b']' | b'}' => *depth -= 1,
+            b':' if *depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn python_block_end(lines: &[&str], start: usize, indent: usize) -> usize {
+    let mut end = start;
+    for (j, line) in lines.iter().enumerate().skip(start + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let line_indent = line.len() - line.trim_start().len();
+        if line_indent <= indent {
+            break;
+        }
+        end = j;
+    }
+    end
+}
+
+fn find_brace_or_semi(line: &str) -> Option<(usize, char)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            break;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => {
+                if b == b'\'' {
+                    let mut j = i + 1;
+                    if j < bytes.len() && bytes[j] == b'\\' {
+                        j += 2;
+                    } else if j < bytes.len() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'\'' {
+                        i = j + 1;
+                        continue;
+                    }
+                    i += 1;
+                } else {
+                    quote = Some(b);
+                    i += 1;
+                }
+            }
+            b'{' | b';' => return Some((i, b as char)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct BraceState {
+    in_block_comment: bool,
+    raw_hashes: Option<usize>,
+    in_string: Option<u8>,
+    escaped: bool,
+}
+
+fn count_braces(line: &str, state: &mut BraceState) -> (i32, i32) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    while i < bytes.len() {
+        if let Some(hashes) = state.raw_hashes {
+            if bytes[i] == b'"' {
+                let mut j = i + 1;
+                let mut count = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' && count < hashes {
+                    count += 1;
+                    j += 1;
+                }
+                if count == hashes {
+                    state.raw_hashes = None;
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if state.in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                state.in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = state.in_string {
+            if state.escaped {
+                state.escaped = false;
+            } else if bytes[i] == b'\\' {
+                state.escaped = true;
+            } else if bytes[i] == q {
+                state.in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            state.in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'r' || (bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r') {
+            let mut j = if bytes[i] == b'r' { i + 1 } else { i + 2 };
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                state.raw_hashes = Some(hashes);
+                i = j + 1;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'"' | b'`' => {
+                state.in_string = Some(bytes[i]);
+                i += 1;
+            }
+            b'\'' => {
+                let mut j = i + 1;
+                if j < bytes.len() && bytes[j] == b'\\' {
+                    j += 2;
+                } else if j < bytes.len() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                opens += 1;
+                i += 1;
+            }
+            b'}' => {
+                closes += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (opens, closes)
+}
+
+fn find_block_end(lines: &[&str], start: usize, sig_end: usize) -> usize {
+    let mut state = BraceState::default();
+    let mut total_opens = 0i32;
+    let mut total_closes = 0i32;
+    let mut seen_open = false;
+    for (j, line) in lines.iter().enumerate().skip(start) {
+        let (opens, closes) = count_braces(line, &mut state);
+        if opens > 0 {
+            seen_open = true;
+        }
+        total_opens += opens;
+        total_closes += closes;
+        if seen_open && total_opens <= total_closes {
+            return j.max(sig_end);
+        }
+    }
+    lines.len().saturating_sub(1).max(start)
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn symbol_summary(entry: &OutlineEntry) -> Option<String> {
+    if entry.indent != 0 {
+        return None;
+    }
+    let name = entry.name.as_ref()?;
+    let exported = match entry.kind {
+        ItemKind::Struct | ItemKind::Enum | ItemKind::Trait => {
+            entry.public || entry.syntax != Syntax::Rust
+        }
+        ItemKind::Fn => entry.syntax != Syntax::Rust || entry.public,
+        ItemKind::Class
+        | ItemKind::Def
+        | ItemKind::Function
+        | ItemKind::Func
+        | ItemKind::Interface => entry.syntax != Syntax::Rust,
+        _ => false,
+    };
+    if !exported {
+        return None;
+    }
+    let prefix = if entry.syntax == Syntax::Rust {
+        "pub "
+    } else {
+        ""
+    };
+    Some(format!("{}{} {}", prefix, entry.kind.label(), name))
+}
+
+fn collect_file_fragments(content: &str, display: &str, syntax: Syntax) -> Vec<Fragment> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let entries = parse_outline(content, syntax);
+    let candidates: Vec<&OutlineEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.kind.is_semantic_block() && e.start >= 1 && e.end <= lines.len() && e.start <= e.end
+        })
+        .collect();
+    let mut leaves: Vec<&OutlineEntry> = Vec::new();
+    for (i, candidate) in candidates.iter().enumerate() {
+        let contains_child = candidates.iter().enumerate().any(|(j, other)| {
+            i != j
+                && other.start >= candidate.start
+                && other.end <= candidate.end
+                && (other.start > candidate.start || other.end < candidate.end)
+        });
+        if !contains_child {
+            leaves.push(candidate);
+        }
+    }
+    leaves.sort_by_key(|e| (e.start, e.end));
+
+    let mut covered = vec![false; lines.len()];
+    let mut fragments = Vec::new();
+    for leaf in leaves {
+        for (start, end) in split_ranges(leaf.start, leaf.end, MAX_BLOCK_LINES) {
+            let text = lines[start - 1..end].join("\n");
+            if !text.trim().is_empty() {
+                fragments.push(Fragment {
+                    path: display.to_string(),
+                    start,
+                    end,
+                    text,
+                });
+            }
+            for flag in covered.iter_mut().take(end).skip(start - 1) {
+                *flag = true;
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        if covered[i] {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < lines.len() && !covered[i] {
+            i += 1;
+        }
+        let run_end = i; // exclusive, also 1-based inclusive end
+        for (start, end) in split_ranges(run_start + 1, run_end, WINDOW_LINES) {
+            let text = lines[start - 1..end].join("\n");
+            if text.trim().is_empty() {
+                continue;
+            }
+            fragments.push(Fragment {
+                path: display.to_string(),
+                start,
+                end,
+                text,
+            });
+        }
+    }
+    fragments
+}
+
+fn split_ranges(start: usize, end: usize, whole_limit: usize) -> Vec<(usize, usize)> {
+    if start > end {
+        return Vec::new();
+    }
+    if end - start + 1 <= whole_limit {
+        return vec![(start, end)];
+    }
+    let mut out = Vec::new();
+    let mut s = start;
+    while s <= end {
+        let e = (s + WINDOW_LINES - 1).min(end);
+        out.push((s, e));
+        s = e + 1;
+    }
+    out
+}
+
+fn normalize_code(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn deduplicate_fragments(fragments: Vec<Fragment>) -> Vec<Fragment> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for fragment in fragments {
+        let norm = normalize_code(&fragment.text);
+        if norm.is_empty() {
+            continue;
+        }
+        if seen.insert(norm) {
+            out.push(fragment);
+        }
+    }
+    out
+}
+
+fn overlap_ratio(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> f64 {
+    let overlap_start = a_start.max(b_start);
+    let overlap_end = a_end.min(b_end);
+    if overlap_start > overlap_end {
+        return 0.0;
+    }
+    let overlap = overlap_end - overlap_start + 1;
+    let min_len = (a_end - a_start + 1).min(b_end - b_start + 1);
+    if min_len == 0 {
+        0.0
+    } else {
+        overlap as f64 / min_len as f64
+    }
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.iter().filter(|t| b.contains(*t)).count();
+    let union = a.len() + b.len() - intersection;
+    if union == 0 {
+        0.0
+    } else {
+        intersection as f64 / union as f64
+    }
+}
+
+fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn format_search_results(
+    selected: &[(&Fragment, f64, HashSet<String>)],
+    budget: usize,
+) -> String {
+    let mut out = String::new();
+    for (rank, (fragment, score, _)) in selected.iter().enumerate() {
+        let header = format!(
+            "{}. {}:{}-{} [bm25={:.2}]\n",
+            rank + 1,
+            fragment.path,
+            fragment.start,
+            fragment.end,
+            score
+        );
+        let separator = if out.is_empty() { 0 } else { 2 };
+        if out.len() + separator + header.len() > budget {
+            break;
+        }
+        if separator > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&header);
+        let remaining = budget - out.len();
+        if fragment.text.len() <= remaining {
+            out.push_str(&fragment.text);
+        } else {
+            let cut = floor_char_boundary(&fragment.text, remaining);
+            out.push_str(&fragment.text[..cut]);
+            break;
+        }
+        if out.len() >= budget {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = NEXT_TMP.fetch_add(1, Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!(
+            "ztmcp_fs_rag_{}_{}_{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn code_outline_rust_keeps_line_ranges_and_drops_bodies() {
+        let dir = temp_dir("outline");
+        let file = dir.join("sample.rs");
+        let content = "\
+use std::collections::HashMap;
+mod inner;
+pub struct Widget<T> {
+    value: T,
+}
+impl<T> Widget<T> {
+    pub fn new(value: T) -> Self {
+        let body_only_marker = 42;
+        Self { value }
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn works() { assert!(true); }
+}
+";
+        fs::write(&file, content).unwrap();
+        let out = code_outline(file.to_str().unwrap()).unwrap();
+        assert!(out.contains("L1-L1 use std::collections::HashMap;"), "{out}");
+        assert!(out.contains("L2-L2 mod inner;"), "{out}");
+        assert!(out.contains("L3-L5 pub struct Widget<T>"), "{out}");
+        assert!(out.contains("L6-L11 impl<T> Widget<T>"), "{out}");
+        assert!(out.contains("L7-L10 pub fn new(value: T) -> Self"), "{out}");
+        assert!(out.contains("L12-L12 #[cfg(test)]"), "{out}");
+        assert!(out.contains("L13-L16 mod tests"), "{out}");
+        assert!(out.contains("L15-L15 fn works()"), "{out}");
+        assert!(!out.contains("body_only_marker"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_outline_directory_ignores_target_git_node_modules_and_tmp() {
+        let dir = temp_dir("walk");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join(".tmcp_tmp")).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub struct Visible;\npub fn api() {}\nfn private_helper() {}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/blob.bin"), [0u8, 159, 146, 150]).unwrap();
+        fs::write(dir.join("target/generated.rs"), "pub fn ghost_target() {}\n").unwrap();
+        fs::write(dir.join(".git/config"), "ghost_git\n").unwrap();
+        fs::write(
+            dir.join("node_modules/pkg/index.js"),
+            "function ghost_node() {}\n",
+        )
+        .unwrap();
+        fs::write(dir.join(".tmcp_tmp/cache.rs"), "pub fn ghost_tmp() {}\n").unwrap();
+
+        let out = code_outline(dir.to_str().unwrap()).unwrap();
+        assert!(out.contains("src/lib.rs (3L): pub struct Visible, pub fn api"), "{out}");
+        assert!(!out.contains("private_helper"), "{out}");
+        assert!(!out.contains("ghost_target"), "{out}");
+        assert!(!out.contains("ghost_git"), "{out}");
+        assert!(!out.contains("ghost_node"), "{out}");
+        assert!(!out.contains("ghost_tmp"), "{out}");
+        assert!(!out.contains("blob.bin"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_finds_real_project_symbols() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let out = code_search(src.to_str().unwrap(), "decode_html_entities").unwrap();
+        assert!(out.starts_with("1. "), "{out}");
+        assert!(out.contains("obscura/dom.rs:"), "{out}");
+        assert!(out.contains("[bm25="), "{out}");
+        assert!(out.contains("decode_html_entities"), "{out}");
+        assert!(out.len() <= MAX_OUTPUT_BYTES, "{} bytes: {out}", out.len());
+        assert!(out.lines().take(1).count() == 1);
+    }
+
+    #[test]
+    fn code_search_respects_output_budget_and_block_format() {
+        let dir = temp_dir("search_budget");
+        let file = dir.join("many.rs");
+        let mut content = String::new();
+        for i in 0..12 {
+            content.push_str(&format!("pub fn needle_{}() {{\n", i));
+            for j in 0..30 {
+                content.push_str(&format!("    let v{} = {} + {};\n", j, i, j));
+            }
+            content.push_str("}\n");
+        }
+        fs::write(&file, content).unwrap();
+        let out = code_search(dir.to_str().unwrap(), "needle").unwrap();
+        assert!(out.len() <= MAX_OUTPUT_BYTES, "{} bytes", out.len());
+        assert!(out.starts_with("1. "), "{out}");
+        assert!(out.contains("many.rs:"), "{out}");
+        assert!(out.contains("[bm25="), "{out}");
+        assert!(out.contains("needle"), "{out}");
+        let entries = out.matches(" [bm25=").count();
+        assert!(entries <= TOP_K, "entries={entries}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_outline_large_file_saves_most_context() {
+        let dom = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/obscura/dom.rs");
+        let content = fs::read_to_string(&dom).unwrap();
+        let outline = code_outline(dom.to_str().unwrap()).unwrap();
+        let ratio = outline.len() as f64 / content.len() as f64;
+        let savings = 1.0 - ratio;
+        assert!(savings >= 0.85, "savings={savings:.3}, ratio={ratio:.3}");
+    }
+}
