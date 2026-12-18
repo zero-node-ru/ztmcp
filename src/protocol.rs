@@ -20,7 +20,7 @@ Core BIOS Commands (~260 tokens):
 
 Protocol Rules:
 1. Emit ONE tool call per turn wrapped strictly in <CMD>command { args }</CMD>.
-2. Tool results return in <REP>...</REP>. Outputs >3.2KB are spilled to .tmcp_tmp/ with a preview.
+2. Tool results return in <REP>...</REP>. Outputs >3.6KB are spilled to .tmcp_tmp/ with a preview.
 3. When the task is completely finished, wrap your final answer in <DONE>summary</DONE>."#
         .to_string()
 }

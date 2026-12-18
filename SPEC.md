@@ -45,7 +45,7 @@ The model emits concise XML-like control blocks instead of JSON objects:
   2. Semantic/prefix repetition blocking.
   3. Sliding-window oscillation detection (`A -> B -> A -> B`).
   4. Hard circuit breaker on consecutive identical tool failures.
-- **Context Overflow Protection (`> 3.2 KB` Guard):** Any tool output exceeding 3200 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + file path so the model can inspect slices via `read_file` without blowing up the context window.
+- **Context Overflow Protection (`> 3.6 KB` Guard):** Any tool output exceeding 3600 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + file path so the model can inspect slices via `read_file` without blowing up the context window.
 - **Async Background Task Queue (`tokio`):** Long-running commands (`cargo build`, test suites, crawlers) run asynchronously via `spawn_task` and are polled via `task_status` without blocking the agent loop.
 - **Safe Data Operations:** Dedicated primitives like `pg_dump` stream database exports directly to disk rather than dumping megabytes of SQL into LLM context.
 
@@ -83,7 +83,7 @@ To prevent intermediate tool schemas, raw search queries, and rejected noise fro
 
 ## 4. Target Repository & Release Roadmap
 
-- **v0.1.0 (Current Milestone — Tier 1 MVP):** Single-binary Rust daemon (`tmcp`) supporting autonomous CLI mode, `--mcp-server` stdio bridge, `LoopGuard`, `>3.2KB` spill-to-disk protection, and async task queue.
+- **v0.1.0 (Current Milestone — Tier 1 MVP):** Single-binary Rust daemon (`tmcp`) supporting autonomous CLI mode, `--mcp-server` stdio bridge, `LoopGuard`, `>3.6KB` spill-to-disk protection, and async task queue.
 - **v0.2.0 (Obscura Embedded):** Direct Rust crate integration for Zero-Copy web extraction and local SIMD/BM25 filtering.
 - **v0.3.0 (Tier 2 Native Bridge):** Shared-memory `u32` token ring-buffer and C++ FFI hooks for Basalt / Strata with KV-cache & DeltaNet state rollback.
 

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
-const SPILL_THRESHOLD_BYTES: usize = 3200;
+const SPILL_THRESHOLD_BYTES: usize = 3600;
 
 pub struct LoopGuard {
     exact_history: HashSet<String>,
@@ -78,7 +78,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_output_keeps_up_to_3200_bytes_inline() {
+    fn guard_output_keeps_up_to_3600_bytes_inline() {
         let payload = "a".repeat(SPILL_THRESHOLD_BYTES);
         let out = guard_output(&payload);
         assert_eq!(out.len(), SPILL_THRESHOLD_BYTES);
@@ -86,10 +86,11 @@ mod tests {
     }
 
     #[test]
-    fn guard_output_spills_over_3200_bytes() {
+    fn guard_output_spills_over_3600_bytes() {
         let payload = "b".repeat(SPILL_THRESHOLD_BYTES + 1);
         let out = guard_output(&payload);
-        assert!(out.contains("Output spilled (3201 bytes)"), "{out}");
+        let expected = format!("Output spilled ({} bytes)", SPILL_THRESHOLD_BYTES + 1);
+        assert!(out.contains(&expected), "{out}");
         assert!(out.contains("--- HEAD ---"), "{out}");
         assert!(out.contains("--- TAIL ---"), "{out}");
         let path = out
