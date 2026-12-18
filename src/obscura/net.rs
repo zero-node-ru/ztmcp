@@ -1,10 +1,17 @@
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, USER_AGENT};
 use reqwest::redirect::Policy;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Modern browser User-Agent to avoid trivial bot blocking.
 pub const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_MAX_REDIRECTS: usize = 10;
+
+static STANDARD_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct NetConfig {
@@ -23,9 +30,9 @@ impl Default for NetConfig {
             .filter(|value| *value > 0)
             .unwrap_or(default_max_body_bytes);
         Self {
-            timeout: Duration::from_secs(20),
-            connect_timeout: Duration::from_secs(8),
-            max_redirects: 10,
+            timeout: DEFAULT_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
             max_body_bytes,
         }
     }
@@ -49,20 +56,35 @@ pub struct HttpClient {
     cfg: NetConfig,
 }
 
+fn build_reqwest_client(cfg: &NetConfig) -> Result<reqwest::Client, String> {
+    let redirect = if cfg.max_redirects == 0 {
+        Policy::none()
+    } else {
+        Policy::limited(cfg.max_redirects)
+    };
+    reqwest::Client::builder()
+        .timeout(cfg.timeout)
+        .connect_timeout(cfg.connect_timeout)
+        .redirect(redirect)
+        .user_agent(BROWSER_USER_AGENT)
+        .build()
+        .map_err(|e| format!("http client init failed: {}", e))
+}
+
 impl HttpClient {
     pub fn new(cfg: NetConfig) -> Result<Self, String> {
-        let redirect = if cfg.max_redirects == 0 {
-            Policy::none()
+        let is_standard = cfg.timeout == DEFAULT_TIMEOUT
+            && cfg.connect_timeout == DEFAULT_CONNECT_TIMEOUT
+            && cfg.max_redirects == DEFAULT_MAX_REDIRECTS;
+        // Building a reqwest client loads TLS roots; on aarch64 that is slow
+        // enough to show up per request. Reuse one standard client.
+        let client = if is_standard {
+            STANDARD_HTTP_CLIENT
+                .get_or_init(|| build_reqwest_client(&cfg))
+                .clone()?
         } else {
-            Policy::limited(cfg.max_redirects)
+            build_reqwest_client(&cfg)?
         };
-        let client = reqwest::Client::builder()
-            .timeout(cfg.timeout)
-            .connect_timeout(cfg.connect_timeout)
-            .redirect(redirect)
-            .user_agent(BROWSER_USER_AGENT)
-            .build()
-            .map_err(|e| format!("http client init failed: {}", e))?;
         Ok(Self { client, cfg })
     }
 

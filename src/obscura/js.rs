@@ -266,6 +266,27 @@ fn parse_json_at(script: &str, start: usize) -> Option<(Value, usize)> {
     None
 }
 
+fn looks_like_html_fragment(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["<p>", "<p ", "<strong>", "<code>", "<br", "<div>", "<div ", "</p>", "</div>"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn clean_embedded_string(s: &str) -> String {
+    if !looks_like_html_fragment(s) {
+        return s.trim().to_string();
+    }
+    let blocks = parse_html(s).extract_text_blocks();
+    let joined = blocks.join(" ");
+    let cleaned = joined.trim();
+    if cleaned.is_empty() {
+        s.trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 fn flatten_value(value: &Value, prefix: Option<&str>, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
@@ -283,7 +304,8 @@ fn flatten_value(value: &Value, prefix: Option<&str>, out: &mut Vec<String>) {
             }
         }
         Value::String(s) => {
-            let text = s.trim();
+            let cleaned = clean_embedded_string(s);
+            let text = cleaned.as_str();
             if !text.is_empty() {
                 match prefix {
                     Some(p) => out.push(format!("{}: {}", p, text)),
@@ -310,6 +332,27 @@ fn flatten_value(value: &Value, prefix: Option<&str>, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flattens_html_state_strings_to_plain_text() {
+        let html = r#"
+        <script>
+          window.__PINIA_STATE__ = {"leadData":{"textHtml":"<p>54.6 tok/s <strong>FastAPI</strong><br>dflash2</p>"}};
+        </script>
+        "#;
+        let data = extract_embedded_data(html);
+        let state = data
+            .iter()
+            .find(|d| d.name == "__PINIA_STATE__")
+            .expect("state extracted");
+        let text = state.searchable_text();
+        assert!(text.contains("54.6 tok/s"), "{text}");
+        assert!(text.contains("FastAPI"), "{text}");
+        assert!(text.contains("dflash2"), "{text}");
+        for tag in ["<p>", "<strong>", "<br"] {
+            assert!(!text.contains(tag), "raw HTML {tag} leaked: {text}");
+        }
+    }
 
     #[test]
     fn extracts_next_data_json_ld_and_state_variables() {

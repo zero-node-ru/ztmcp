@@ -658,28 +658,45 @@ fn is_block_tag(tag: &str) -> bool {
 }
 
 fn looks_like_ad_block(value: &str) -> bool {
-    value
+    let tokens: Vec<String> = value
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
-        .any(|token| {
-            let t = token.to_ascii_lowercase();
-            matches!(
-                t.as_str(),
-                "ad" | "ads"
-                    | "advert"
-                    | "advertisement"
-                    | "adsbygoogle"
-                    | "sponsor"
-                    | "sponsored"
-                    | "promo"
-                    | "banner"
-                    | "sidebar"
-                    | "newsletter"
-                    | "cookie"
-                    | "social"
-                    | "share"
-            ) || t.starts_with("advert")
-        })
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    for (i, t) in tokens.iter().enumerate() {
+        // Layout wrappers such as `tm-page__main_has-sidebar` or
+        // `sidebar-visible` describe the page layout, not a sidebar block.
+        // Only suppress a real sidebar element, not its parent wrapper.
+        if t == "sidebar" {
+            let prev = i.checked_sub(1).and_then(|idx| tokens.get(idx)).map(String::as_str);
+            let next = tokens.get(i + 1).map(String::as_str);
+            if matches!(prev, Some("has" | "with" | "without" | "no"))
+                || matches!(next, Some("visible" | "hidden" | "collapsed" | "open"))
+            {
+                continue;
+            }
+            return true;
+        }
+        if matches!(
+            t.as_str(),
+            "ad" | "ads"
+                | "advert"
+                | "advertisement"
+                | "adsbygoogle"
+                | "sponsor"
+                | "sponsored"
+                | "promo"
+                | "banner"
+                | "newsletter"
+                | "cookie"
+                | "social"
+                | "share"
+        ) || t.starts_with("advert")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_text(text: &str) -> String {
@@ -1089,6 +1106,27 @@ mod tests {
         assert!(!joined.contains("minutes ago"));
         assert!(!joined.contains("1248"));
         assert!(!joined.contains("578"));
+    }
+
+    #[test]
+    fn keeps_content_inside_layout_wrapper_with_has_sidebar_class() {
+        let html = r#"
+        <html><body>
+          <div class="tm-page__main_has-sidebar tm-page__main">
+            <article class="tm-article-presenter__content">
+              <div class="article-body">
+                <div class="article-formatted-body">
+                  <p>FastAPI, dflash2, swapfile_strata and HSA_OVERRIDE_GFX_VERSION=10.3.0.</p>
+                </div>
+              </div>
+            </article>
+            <div class="sidebar">Sidebar noise</div>
+          </div>
+        </body></html>
+        "#;
+        let joined = parse_html(html).extract_text_blocks().join("\n");
+        assert!(joined.contains("FastAPI, dflash2, swapfile_strata"), "{joined}");
+        assert!(!joined.contains("Sidebar noise"), "{joined}");
     }
 
     #[test]

@@ -53,8 +53,16 @@ impl ParsedPage {
         // Once real text blocks exist, feeding the raw `ld+json` dump into RAG
         // only adds boilerplate (`@type`, `headline`, ...) to `<REP>`.
         let has_text_blocks = !items.is_empty();
+        let dom_chars: usize = items.iter().map(|s| s.chars().count()).sum();
+        // State variables (`__PINIA_STATE__`, `__NUXT__`, `__INITIAL_STATE__`)
+        // repeat DOM content as JSON, with HTML strings and metadata keys. Keep
+        // them only as a fallback for SPA shells that render almost no DOM text.
+        let suppress_state = has_text_blocks && dom_chars >= 400;
         for data in &self.embedded {
             if has_text_blocks && data.kind == EmbeddedKind::JsonLd {
+                continue;
+            }
+            if suppress_state && data.kind == EmbeddedKind::StateVariable {
                 continue;
             }
             let text = data.searchable_text();
@@ -828,6 +836,65 @@ mod tests {
         let page = parsed_from_html("https://example.test/spa", html);
         let joined = page.stream_items().join("\n");
         assert!(joined.contains("JSON-LD only headline"));
+    }
+
+    #[tokio::test]
+    async fn habr_like_page_keeps_body_and_suppresses_pinia_state() {
+        let html = r#"
+        <html><head>
+          <script>
+            window.__PINIA_STATE__ = {
+              "articlesList": {"1120972": {"leadData": {"textHtml": "<p>54.6 tok/s на Qwen4-35B-A3B</p>"}, "metadata": {"metaDescription": "Лид статьи"}}}
+            };
+          </script>
+        </head><body>
+          <div class="tm-page__main_has-sidebar tm-page__main">
+            <div class="tm-page__wrapper">
+              <article class="tm-article-presenter__content">
+                <div class="article-body" id="post-content-body">
+                  <div class="tm-article-body">
+                    <div class="article-formatted-body article-formatted-body_version-2">
+                      <p>Локальный запуск LLM на AMD RX 6650 XT требует аккуратной настройки памяти, контекста и квантования; ниже приведены параметры стенда, конфигурация Strata Engine и результаты замеров для четырёх MoE-моделей.</p>
+                      <p>FastAPI прокси на порту 8081 ограничивает окно контекста до 13 000 токенов через tiktoken cl100k_base и удаляет поле модели из ответа.</p>
+                      <pre><code>HSA_OVERRIDE_GFX_VERSION=10.3.0 ./strata serve --kv q4_0 --mmap-experts
+/swapfile_strata 32G, vm.swappiness=10, dflash2, 2 006 экспертов в VRAM</code></pre>
+                      <table><tr><th>Модель</th><th>tok/s</th></tr><tr><td>Qwen4-35B-A3B</td><td>54.6</td></tr></table>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        </body></html>
+        "#;
+        let page = parsed_from_html("https://habr.com/ru/articles/1120972/", html);
+        let joined = page.stream_items().join("\n");
+        for fact in [
+            "FastAPI",
+            "tiktoken",
+            "13 000",
+            "dflash2",
+            "2 006",
+            "HSA_OVERRIDE_GFX_VERSION=10.3.0",
+            "swapfile_strata",
+            "54.6",
+        ] {
+            assert!(joined.contains(fact), "missing body fact {fact}: {joined}");
+        }
+        assert!(!joined.contains("__PINIA_STATE__"), "state leaked: {joined}");
+        for tag in ["<p>", "<strong>", "<code>", "<div"] {
+            assert!(!joined.contains(tag), "raw HTML tag {tag} leaked: {joined}");
+        }
+
+        let filtered = filter_page(&page, "FastAPI tiktoken dflash2 swapfile_strata", 5)
+            .await
+            .unwrap();
+        assert!(filtered.contains("FastAPI"));
+        assert!(filtered.contains("dflash2"));
+        assert!(filtered.contains("swapfile_strata"));
+        assert!(!filtered.contains("__PINIA_STATE__"));
+        assert!(!filtered.contains("<p>"));
+        assert!(!filtered.contains("<code>"));
     }
 
     #[tokio::test]
