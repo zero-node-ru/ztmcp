@@ -6,6 +6,10 @@ description = "Token-Efficient Model Context Protocol: 75-97% token reduction & 
 license = "MIT"
 repository = "https://github.com/zero-node-ru/ztmcp"
 
+[lib]
+name = "ztmcp"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
