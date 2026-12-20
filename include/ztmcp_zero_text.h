@@ -76,6 +76,9 @@ void ztmcp_zero_text_harness_set_engine_state(
 void ztmcp_zero_text_harness_set_category(
     zt_zero_text_harness_t *handle,
     uint32_t category);
+void ztmcp_zero_text_harness_set_vocab_size(
+    zt_zero_text_harness_t *handle,
+    uint32_t vocab_size);
 size_t ztmcp_zero_text_harness_process_batch(
     zt_zero_text_harness_t *handle,
     const zt_verified_token_batch_t *batch,

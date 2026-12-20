@@ -7,7 +7,9 @@
 use super::harness::{
     BasaltHookAction, DeltaNetStateSnapshot, HarnessEvent, SpoilerCategory, ZeroTextHarness,
 };
-use super::{TOOL_CLOSE_ID, TOOL_EXEC_ID, TOOL_OPEN_ID};
+use super::{
+    ValidatedTokenSlice, DEFAULT_MAX_BATCH_LEN, TOOL_CLOSE_ID, TOOL_EXEC_ID, TOOL_OPEN_ID,
+};
 use std::os::raw::{c_char, c_void};
 use std::slice;
 
@@ -201,10 +203,25 @@ pub unsafe extern "C" fn ztmcp_zero_text_harness_set_category(
     }
 }
 
+/// # Safety
+/// `handle` must be a valid live pointer from `ztmcp_zero_text_harness_new`.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_harness_set_vocab_size(
+    handle: *mut ZtZeroTextHarness,
+    vocab_size: u32,
+) {
+    if handle.is_null() {
+        return;
+    }
+    (*handle).inner.set_vocab_size(vocab_size);
+}
+
 /// Feed tokens that passed speculative verification (MTP / DFlash 2) into the
 /// harness. The callback receives borrowed `ZtBasaltHookAction` descriptors and
 /// must consume/copy them before returning. Returns the number of hook actions
-/// emitted (normally 0 or 1 per batch).
+/// emitted (normally 0 or 1 per batch). Invalid token IDs, non-control IDs above
+/// `vocab_size`, or batches longer than `DEFAULT_MAX_BATCH_LEN` return `0`
+/// without invoking the callback.
 ///
 /// # Safety
 /// `handle` must be valid; `batch` must point to a valid descriptor whose
@@ -220,6 +237,9 @@ pub unsafe extern "C" fn ztmcp_zero_text_harness_process_batch(
         return 0;
     }
     let batch = &*batch;
+    if batch.len > DEFAULT_MAX_BATCH_LEN {
+        return 0;
+    }
     let tokens = if batch.len == 0 {
         &[][..]
     } else {
@@ -228,6 +248,10 @@ pub unsafe extern "C" fn ztmcp_zero_text_harness_process_batch(
         }
         slice::from_raw_parts(batch.tokens, batch.len)
     };
+    let vocab_size = (*handle).inner.vocab_size();
+    if ValidatedTokenSlice::new(tokens, vocab_size, DEFAULT_MAX_BATCH_LEN).is_err() {
+        return 0;
+    }
     let events = (*handle).inner.process_verified_batch(tokens);
     let mut hook_count = 0usize;
     for event in events {
@@ -261,7 +285,7 @@ pub unsafe extern "C" fn ztmcp_zero_text_invoke_hook_registration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zero_text::hash_recurrent_state;
+    use crate::zero_text::{hash_recurrent_state, DEFAULT_VOCAB_SIZE};
 
     #[test]
     fn ffi_descriptor_matches_rollback_action() {
@@ -347,7 +371,7 @@ mod tests {
         let mut tokens = vec![100u32, TOOL_OPEN_ID];
         tokens.extend(encoder.encode_bytes(&command.encode()));
         tokens.push(TOOL_EXEC_ID);
-        tokens.push(0xDEAD_BEEF);
+        tokens.push(0x0BAD);
         tokens.push(TOOL_CLOSE_ID);
 
         let batch = ZtVerifiedTokenBatch {
@@ -373,7 +397,60 @@ mod tests {
         assert_eq!(captured.state, state);
         assert_eq!(captured.state_hash, hash_recurrent_state(&state));
         assert_eq!(encoder.decode_text(&captured.facts), "FFI_OK");
-        assert!(!captured.facts.contains(&0xDEAD_BEEF));
+        assert!(!captured.facts.contains(&0x0BAD));
+
+        unsafe { ztmcp_zero_text_harness_free(harness) };
+    }
+
+    #[test]
+    fn ffi_harness_rejects_invalid_and_oversized_batches_without_callback() {
+        let harness = ztmcp_zero_text_harness_new();
+        assert!(!harness.is_null());
+        let mut captured = CapturedHook::default();
+        let user_data = &mut captured as *mut CapturedHook as *mut c_void;
+
+        // Token >= default vocab_size and not a control token.
+        let invalid = [10u32, DEFAULT_VOCAB_SIZE];
+        let batch = ZtVerifiedTokenBatch {
+            tokens: invalid.as_ptr(),
+            len: invalid.len(),
+            verified_pos_end: invalid.len(),
+            recurrent_state_hash: 0,
+        };
+        let count = unsafe {
+            ztmcp_zero_text_harness_process_batch(harness, &batch, Some(capture_hook), user_data)
+        };
+        assert_eq!(count, 0);
+        assert_eq!(captured.calls, 0);
+
+        // Setter lowers vocab_size: token 64 becomes invalid and blocks callback.
+        unsafe { ztmcp_zero_text_harness_set_vocab_size(harness, 64) };
+        let invalid_after_set = [TOOL_OPEN_ID, TOOL_EXEC_ID, 64, TOOL_CLOSE_ID];
+        let batch = ZtVerifiedTokenBatch {
+            tokens: invalid_after_set.as_ptr(),
+            len: invalid_after_set.len(),
+            verified_pos_end: invalid_after_set.len(),
+            recurrent_state_hash: 0,
+        };
+        let count = unsafe {
+            ztmcp_zero_text_harness_process_batch(harness, &batch, Some(capture_hook), user_data)
+        };
+        assert_eq!(count, 0);
+        assert_eq!(captured.calls, 0);
+
+        // Batch over DEFAULT_MAX_BATCH_LEN is rejected before slice creation.
+        let oversized = vec![0u32; DEFAULT_MAX_BATCH_LEN + 1];
+        let batch = ZtVerifiedTokenBatch {
+            tokens: oversized.as_ptr(),
+            len: oversized.len(),
+            verified_pos_end: oversized.len(),
+            recurrent_state_hash: 0,
+        };
+        let count = unsafe {
+            ztmcp_zero_text_harness_process_batch(harness, &batch, Some(capture_hook), user_data)
+        };
+        assert_eq!(count, 0);
+        assert_eq!(captured.calls, 0);
 
         unsafe { ztmcp_zero_text_harness_free(harness) };
     }

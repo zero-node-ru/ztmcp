@@ -36,6 +36,56 @@ pub const TOOL_OPEN_ID: u32 = 0x7A4D_0001;
 pub const TOOL_EXEC_ID: u32 = 0x7A4D_0002;
 pub const TOOL_CLOSE_ID: u32 = 0x7A4D_0003;
 
+/// Default upper bound on a single verified token batch crossing the FFI edge.
+pub const DEFAULT_MAX_BATCH_LEN: usize = 65_536;
+/// Default tokenizer vocabulary ceiling accepted by the engine contract.
+pub const DEFAULT_VOCAB_SIZE: u32 = 256_000;
+
+pub fn is_control_token(id: u32) -> bool {
+    matches!(id, TOOL_OPEN_ID | TOOL_EXEC_ID | TOOL_CLOSE_ID)
+}
+
+/// Contract wrapper for token IDs that are safe to hand to the C++/CUDA engine.
+///
+/// Every token must either be a valid vocabulary ID (`< vocab_size`) or one of
+/// the reserved control tokens. The slice length is also bounded to prevent
+/// oversized batches from crossing the ABI boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedTokenSlice<'a>(&'a [u32]);
+
+impl<'a> ValidatedTokenSlice<'a> {
+    pub fn new(tokens: &'a [u32], vocab_size: u32, max_len: usize) -> Result<Self, String> {
+        if tokens.len() > max_len {
+            return Err(format!(
+                "token batch length {} exceeds max_len {}",
+                tokens.len(),
+                max_len
+            ));
+        }
+        for (position, &id) in tokens.iter().enumerate() {
+            if id >= vocab_size && !is_control_token(id) {
+                return Err(format!(
+                    "invalid token id {} at position {} (vocab_size={})",
+                    id, position, vocab_size
+                ));
+            }
+        }
+        Ok(Self(tokens))
+    }
+
+    pub fn as_slice(&self) -> &'a [u32] {
+        self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 pub const SPOILER_WEB: &str = "[WEB]";
 pub const SPOILER_FS: &str = "[FS]";
 pub const SPOILER_DB: &str = "[DB]";
@@ -409,6 +459,42 @@ mod tests {
         assert_eq!(TOOL_CLOSE, "<|tool_close|>");
         assert_eq!(SPOILER_HEADERS, ["[WEB]", "[FS]", "[DB]", "[SYS]"]);
         assert_eq!(CONTROL_TOKENS.len(), 3);
+    }
+
+    #[test]
+    fn validated_token_slice_accepts_in_vocab_and_control_tokens() {
+        let tokens = [
+            0,
+            1,
+            DEFAULT_VOCAB_SIZE - 1,
+            TOOL_OPEN_ID,
+            TOOL_EXEC_ID,
+            TOOL_CLOSE_ID,
+        ];
+        let validated = ValidatedTokenSlice::new(&tokens, DEFAULT_VOCAB_SIZE, DEFAULT_MAX_BATCH_LEN)
+            .expect("valid tokens must pass");
+        assert_eq!(validated.as_slice(), &tokens);
+        assert_eq!(validated.len(), tokens.len());
+        assert!(!validated.is_empty());
+    }
+
+    #[test]
+    fn validated_token_slice_rejects_out_of_vocab_token_with_position() {
+        let tokens = [1, 2, DEFAULT_VOCAB_SIZE];
+        let err = ValidatedTokenSlice::new(&tokens, DEFAULT_VOCAB_SIZE, DEFAULT_MAX_BATCH_LEN)
+            .expect_err("out-of-vocab token must be rejected");
+        assert!(err.contains("invalid token id"), "{err}");
+        assert!(err.contains(&DEFAULT_VOCAB_SIZE.to_string()), "{err}");
+        assert!(err.contains("position 2"), "{err}");
+    }
+
+    #[test]
+    fn validated_token_slice_rejects_batch_over_max_len() {
+        let tokens = vec![0u32; DEFAULT_MAX_BATCH_LEN + 1];
+        let err = ValidatedTokenSlice::new(&tokens, DEFAULT_VOCAB_SIZE, DEFAULT_MAX_BATCH_LEN)
+            .expect_err("oversized batch must be rejected");
+        assert!(err.contains("exceeds max_len"), "{err}");
+        assert!(err.contains(&(DEFAULT_MAX_BATCH_LEN + 1).to_string()), "{err}");
     }
 
     #[test]

@@ -90,8 +90,8 @@ fn full_cycle_tool_open_snapshot_obscura_filter_rollback() {
     assert_eq!(encoder.decode_text(&spoiler_popped), "[WEB]");
 
     // 2) Binary command + <|tool_exec|>, then noisy intermediate tokens + <|tool_close|>.
-    let junk_a: u32 = 0xDEAD_BEEF;
-    let junk_b: u32 = 0xCAFE_BABE;
+    let junk_a: u32 = 0x0BAD;
+    let junk_b: u32 = 0x0CAFE;
     let mut rest = command_tokens;
     rest.push(TOOL_EXEC_ID);
     rest.push(junk_a);

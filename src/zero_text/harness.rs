@@ -2,8 +2,8 @@
 //! execution on `<|tool_exec|>` -> `BasaltHookAction` rollback on `<|tool_close|>`.
 
 use super::{
-    hash_recurrent_state, InterceptPhase, SharedRingBuffer, TOOL_CLOSE_ID, TOOL_EXEC_ID,
-    TOOL_OPEN_ID,
+    hash_recurrent_state, InterceptPhase, SharedRingBuffer, ValidatedTokenSlice,
+    DEFAULT_MAX_BATCH_LEN, DEFAULT_VOCAB_SIZE, TOOL_CLOSE_ID, TOOL_EXEC_ID, TOOL_OPEN_ID,
 };
 use std::sync::Arc;
 
@@ -278,6 +278,7 @@ pub struct ZeroTextHarness {
     position: usize,
     layer_states: Vec<u8>,
     category: SpoilerCategory,
+    vocab_size: u32,
     pending: Option<PendingTool>,
     last_action: Option<BasaltHookAction>,
     last_facts_text: String,
@@ -314,6 +315,7 @@ impl ZeroTextHarness {
             position: 0,
             layer_states: Vec::new(),
             category: SpoilerCategory::Web,
+            vocab_size: DEFAULT_VOCAB_SIZE,
             pending: None,
             last_action: None,
             last_facts_text: String::new(),
@@ -353,6 +355,14 @@ impl ZeroTextHarness {
 
     pub fn set_category(&mut self, category: SpoilerCategory) {
         self.category = category;
+    }
+
+    pub fn vocab_size(&self) -> u32 {
+        self.vocab_size
+    }
+
+    pub fn set_vocab_size(&mut self, vocab_size: u32) {
+        self.vocab_size = vocab_size;
     }
 
     /// Update the simulated engine state (KV position + DeltaNet layer bytes).
@@ -449,7 +459,15 @@ impl ZeroTextHarness {
             Err(err) => (None, format!("ERROR: {}", err)),
         };
 
-        let fact_tokens = self.encoder.encode_text(&fact_text);
+        let raw_fact_tokens = self.encoder.encode_text(&fact_text);
+        let fact_tokens = match ValidatedTokenSlice::new(
+            &raw_fact_tokens,
+            self.vocab_size,
+            DEFAULT_MAX_BATCH_LEN,
+        ) {
+            Ok(_) => raw_fact_tokens,
+            Err(_) => Vec::new(),
+        };
         let _ = self.ring.write_batch(&fact_tokens);
         pending.fact_tokens = fact_tokens.clone();
         self.last_facts_text = fact_text;
@@ -491,12 +509,20 @@ impl ZeroTextHarness {
             return HarnessEvent::HookAction(action);
         };
 
+        let fact_tokens_u32 = match ValidatedTokenSlice::new(
+            &pending.fact_tokens,
+            self.vocab_size,
+            DEFAULT_MAX_BATCH_LEN,
+        ) {
+            Ok(_) => pending.fact_tokens.clone(),
+            Err(_) => Vec::new(),
+        };
         let action = BasaltHookAction::RollbackAndPrefill {
             truncate_to_pos: pending.pos_start,
             restored_state: pending.snapshot.clone(),
-            fact_tokens_u32: pending.fact_tokens.clone(),
+            fact_tokens_u32: fact_tokens_u32.clone(),
         };
-        self.position = pending.pos_start + pending.fact_tokens.len();
+        self.position = pending.pos_start + fact_tokens_u32.len();
         self.layer_states = pending.snapshot.layer_states;
         self.phase = InterceptPhase::Idle;
         self.last_action = Some(action.clone());
@@ -504,6 +530,9 @@ impl ZeroTextHarness {
     }
 
     pub fn process_verified_batch(&mut self, tokens: &[u32]) -> Vec<HarnessEvent> {
+        if ValidatedTokenSlice::new(tokens, self.vocab_size, DEFAULT_MAX_BATCH_LEN).is_err() {
+            return Vec::new();
+        }
         let mut events = Vec::new();
         for &token in tokens {
             events.extend(self.on_verified_token(token));
@@ -587,8 +616,9 @@ pub(crate) fn run_live_web_fetch_zero_text_impl(
     stream.extend_from_slice(&command_tokens);
     stream.push(TOOL_EXEC_ID);
     // Garbage "logits" tail after the tool call: must be discarded, never
-    // forwarded and never mixed into the facts.
-    stream.extend_from_slice(&[0xDEAD_BEEF, 0xCAFE_BABE, 0x0BAD_F00D]);
+    // forwarded and never mixed into the facts. Keep IDs within vocab_size so
+    // the batch still satisfies ValidatedTokenSlice.
+    stream.extend_from_slice(&[0x0BAD, 0x0CAFE, 0x0F00D]);
     stream.push(TOOL_CLOSE_ID);
 
     let events = harness.process_verified_batch(&stream);
@@ -725,7 +755,7 @@ mod tests {
         let mut stream = vec![7u32, TOOL_OPEN_ID];
         stream.extend(tokens);
         stream.push(TOOL_EXEC_ID);
-        stream.push(900_001);
+        stream.push(90_001);
         stream.push(TOOL_CLOSE_ID);
 
         let events = harness.process_verified_batch(&stream);
@@ -742,10 +772,22 @@ mod tests {
                 assert!(restored_state.verify_hash());
                 let decoded = ByteFallbackEncoder.decode_text(fact_tokens_u32);
                 assert!(decoded.contains("ABC"));
-                assert!(!decoded.contains("900001"));
+                assert!(!decoded.contains("90001"));
+                assert!(!fact_tokens_u32.contains(&90_001));
             }
         }
         assert_eq!(harness.phase(), InterceptPhase::Idle);
         assert!(harness.discarded_tokens() >= 1);
+    }
+
+    #[test]
+    fn harness_vocab_size_defaults_and_updates() {
+        let mut harness = ZeroTextHarness::new();
+        assert_eq!(harness.vocab_size(), DEFAULT_VOCAB_SIZE);
+        harness.set_vocab_size(32_000);
+        assert_eq!(harness.vocab_size(), 32_000);
+        assert!(harness
+            .process_verified_batch(&[TOOL_OPEN_ID, 32_000])
+            .is_empty());
     }
 }
