@@ -216,6 +216,63 @@ pub unsafe extern "C" fn ztmcp_zero_text_harness_set_vocab_size(
     (*handle).inner.set_vocab_size(vocab_size);
 }
 
+/// Returns a borrowed pointer to the UTF-8 bytes of the last facts text
+/// produced on `<|tool_exec|>` (valid until the next harness call or free).
+/// Writes the byte length to `len` when non-null. Returns NULL for a null
+/// handle. This additive ABI entry lets Python encode the exact facts with the
+/// model's real tokenizer instead of the byte-fallback IDs.
+///
+/// # Safety
+/// `handle` must be a valid live pointer from `ztmcp_zero_text_harness_new`
+/// (or NULL). `len` must be a valid writable pointer when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_harness_last_facts_text(
+    handle: *mut ZtZeroTextHarness,
+    len: *mut usize,
+) -> *const u8 {
+    if !len.is_null() {
+        *len = 0;
+    }
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    let text = (*handle).inner.last_facts_text();
+    if !len.is_null() {
+        *len = text.len();
+    }
+    text.as_ptr()
+}
+
+/// Validate a token slice with `ValidatedTokenSlice` (control tokens allowed,
+/// every other ID must be `< vocab_size`, length must be `<= max_len`).
+/// Returns `0` when valid and `-1` when invalid.
+///
+/// # Safety
+/// `tokens` must point to at least `len` readable `u32` values when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn ztmcp_zero_text_validate_tokens(
+    tokens: *const u32,
+    len: usize,
+    vocab_size: u32,
+    max_len: usize,
+) -> i32 {
+    if len > max_len {
+        return -1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    if tokens.is_null() {
+        return -1;
+    }
+    let slice = slice::from_raw_parts(tokens, len);
+    if ValidatedTokenSlice::new(slice, vocab_size, max_len).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
 /// Feed tokens that passed speculative verification (MTP / DFlash 2) into the
 /// harness. The callback receives borrowed `ZtBasaltHookAction` descriptors and
 /// must consume/copy them before returning. Returns the number of hook actions
@@ -399,7 +456,41 @@ mod tests {
         assert_eq!(encoder.decode_text(&captured.facts), "FFI_OK");
         assert!(!captured.facts.contains(&0x0BAD));
 
+        let mut text_len = 0usize;
+        let text_ptr = unsafe { ztmcp_zero_text_harness_last_facts_text(harness, &mut text_len) };
+        assert!(!text_ptr.is_null());
+        let text = unsafe { slice::from_raw_parts(text_ptr, text_len) };
+        assert_eq!(std::str::from_utf8(text).unwrap(), "FFI_OK");
+        assert!(unsafe { ztmcp_zero_text_harness_last_facts_text(std::ptr::null_mut(), &mut text_len) }.is_null());
+        assert_eq!(text_len, 0);
+
         unsafe { ztmcp_zero_text_harness_free(harness) };
+    }
+
+    #[test]
+    fn ffi_validate_tokens_matches_validated_slice_contract() {
+        let valid = [1u32, 2, TOOL_OPEN_ID, TOOL_CLOSE_ID];
+        assert_eq!(
+            unsafe { ztmcp_zero_text_validate_tokens(valid.as_ptr(), valid.len(), 32, 64) },
+            0
+        );
+        let invalid = [1u32, 32];
+        assert_ne!(
+            unsafe { ztmcp_zero_text_validate_tokens(invalid.as_ptr(), invalid.len(), 32, 64) },
+            0
+        );
+        assert_ne!(
+            unsafe { ztmcp_zero_text_validate_tokens(valid.as_ptr(), valid.len(), 32, 2) },
+            0
+        );
+        assert_eq!(
+            unsafe { ztmcp_zero_text_validate_tokens(std::ptr::null(), 0, 32, 64) },
+            0
+        );
+        assert_ne!(
+            unsafe { ztmcp_zero_text_validate_tokens(std::ptr::null(), 1, 32, 64) },
+            0
+        );
     }
 
     #[test]

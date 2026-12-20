@@ -79,6 +79,17 @@ void ztmcp_zero_text_harness_set_category(
 void ztmcp_zero_text_harness_set_vocab_size(
     zt_zero_text_harness_t *handle,
     uint32_t vocab_size);
+/* Borrowed UTF-8 bytes of the last facts text; valid until the next harness
+ * call or free. Writes the byte length to *len when len is non-NULL. */
+const uint8_t *ztmcp_zero_text_harness_last_facts_text(
+    zt_zero_text_harness_t *handle,
+    size_t *len);
+/* ValidatedTokenSlice contract check: returns 0 when valid, -1 when invalid. */
+int32_t ztmcp_zero_text_validate_tokens(
+    const uint32_t *tokens,
+    size_t len,
+    uint32_t vocab_size,
+    size_t max_len);
 size_t ztmcp_zero_text_harness_process_batch(
     zt_zero_text_harness_t *handle,
     const zt_verified_token_batch_t *batch,
