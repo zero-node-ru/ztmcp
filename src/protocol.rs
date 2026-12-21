@@ -9,10 +9,11 @@ pub fn build_bios_prompt() -> String {
     r#"You are an autonomous agent powered by tMCP (Token-Efficient Model Context Protocol).
 Instead of JSON schemas, invoke tools using compact Rust-like signatures inside <CMD>...</CMD> tags.
 
-Core BIOS Commands (~260 tokens):
+Core BIOS Commands (~300 tokens):
 - read_file { path: String, start_line: usize, end_line: usize }
 - edit_file { path: String, target: String, replacement: String }
 - run_cmd { cmd: String }
+- web_fetch { url: String, query: String } -> fetches & filters web pages in RAM into top relevant facts (prefer over curl/run_cmd for HTTP/HTTPS URLs)
 - spawn_task { cmd: String } -> returns task_id for long jobs
 - task_status { id: String } -> checks async task output
 - load_cat { cat: String } -> loads domain tools: "db", "web", "git", "sys", "net", "fs", "mcp" (lazy)
@@ -21,7 +22,8 @@ Core BIOS Commands (~260 tokens):
 Protocol Rules:
 1. Emit ONE tool call per turn wrapped strictly in <CMD>command { args }</CMD>.
 2. Tool results return in <REP>...</REP>. Outputs >3.6KB are spilled to .tmcp_tmp/ with a preview.
-3. When the task is completely finished, wrap your final answer in <DONE>summary</DONE>."#
+3. web_fetch already extracts and ranks the relevant facts from the page; once facts are returned, do NOT re-fetch the same URL—synthesize the final answer in <DONE>...</DONE> immediately.
+4. When the task is completely finished, wrap your final answer in <DONE>summary</DONE>."#
         .to_string()
 }
 

@@ -14,7 +14,7 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 3. **Text-Layer Bottleneck in Local Inference:** In local LLM engines, forcing the model to generate UTF-8 text/JSON for internal tool calls, detokenizing it, parsing JSON, and re-tokenizing results wastes compute and pollutes the KV-cache with intermediate noise.
 
 **ztMCP** solves this through a **Two-Tier Architecture**:
-- **Tier 1 (Universal Wire Protocol & Rust Daemon):** A drop-in, ultra-compact Rust-signature & XML-tag protocol that reduces static prompt overhead by **75–90%** (~260 tokens) and works immediately with any cloud LLM (Claude, GPT, Gemini) or local runner (Ollama, vLLM, llama.cpp), as well as standard IDEs (Cursor, VS Code, Claude Desktop) via a single `--mcp-server` bridge.
+- **Tier 1 (Universal Wire Protocol & Rust Daemon):** A drop-in, ultra-compact Rust-signature & XML-tag protocol that reduces static prompt overhead by **75–90%** (~300 tokens) and works immediately with any cloud LLM (Claude, GPT, Gemini) or local runner (Ollama, vLLM, llama.cpp), as well as standard IDEs (Cursor, VS Code, Claude Desktop) via a single `--mcp-server` bridge.
 - **Tier 2 (Native Zero-Text / Token-Level Engine):** A direct C++/Rust FFI/IPC integration into local inference engines (such as **Basalt / Strata**) using raw `u32` token IDs, Zero-Copy shared memory (`rkyv`), **KV-Cache & Recurrent State-Snapshot Rollback**, and a streaming headless browser/RAG pipeline (**Obscura**).
 
 ---
@@ -22,7 +22,7 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 ## 2. Tier 1 Specification: Compact Signature Wire & Rust Daemon
 
 ### 2.1. Prompt Footprint ("BIOS + Lazy Loading")
-Instead of dumping all tool schemas upfront, the system prompt contains only a minimal **Core BIOS (~260 tokens)** listing compact Rust-like enum signatures and two discovery primitives:
+Instead of dumping all tool schemas upfront, the system prompt contains only a minimal **Core BIOS (~300 tokens)** listing compact Rust-like enum signatures and two discovery primitives:
 - `load_cat { cat: String }` — dynamically injects compact signatures for a specific domain (`db`, `web`, `git`, `sys`, `net`, `fs`, `mcp`, or `mcp:<server>` for an external stdio MCP server configured in `ZTMCP_MCP_CONFIG` / `.tmcp_tmp/mcp_servers.json`).
 - `load_skill { name: String }` — loads high-level multi-step playbooks/workflows on demand.
 
