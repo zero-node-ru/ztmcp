@@ -12,6 +12,8 @@ pub mod bm25;
 pub mod chunker;
 pub mod pipeline;
 pub mod rrf;
+#[cfg(feature = "bge-m3")]
+pub mod bge_m3;
 
 pub use bm25::{tokenize, Bm25Index};
 pub use chunker::{chunk_text, ChunkConfig};
@@ -20,6 +22,8 @@ pub use pipeline::{
     RankedChunk, StreamConfig,
 };
 pub use rrf::rrf_fuse;
+#[cfg(feature = "bge-m3")]
+pub use bge_m3::{BgeM3Config, BgeM3Embedder};
 
 /// Pure navigation labels that carry no content. Shared by the DOM extractor
 /// (to drop the block) and the RAG ranker (to drop embedded/JS chunks).

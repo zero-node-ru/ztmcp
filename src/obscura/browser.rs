@@ -244,13 +244,26 @@ impl ArenaTextExtractor for PassthroughTextExtractor {
     }
 }
 
+/// Default embedder for new browser sessions: the lazy `BAAI/bge-m3` ONNX
+/// embedder when the optional `bge-m3` feature is enabled and model weights
+/// are available, otherwise the deterministic hashing fallback.
+fn default_embedder() -> Arc<dyn ChunkEmbedder> {
+    #[cfg(feature = "bge-m3")]
+    {
+        if let Some(embedder) = crate::rag::bge_m3::BgeM3Embedder::shared_default() {
+            return embedder;
+        }
+    }
+    Arc::new(HashingEmbedder::default())
+}
+
 impl BrowserSession {
     pub fn new() -> Result<Self, String> {
         Self::with_config(NetConfig::default())
     }
 
     pub fn with_config(cfg: NetConfig) -> Result<Self, String> {
-        Self::with_config_and_embedder(cfg, Arc::new(HashingEmbedder::default()))
+        Self::with_config_and_embedder(cfg, default_embedder())
     }
 
     /// Inject a custom embedder (for example a lazy-loaded `bge-m3`) without
@@ -571,7 +584,7 @@ pub fn fetch_facts_blocking(
             &page,
             &query,
             top_k,
-            Arc::new(HashingEmbedder::default()),
+            session.embedder.clone(),
         )
         .await
     })?
@@ -981,5 +994,24 @@ mod tests {
         assert!(streamed.join(" ").contains("Session persisted in RAM"));
         assert_eq!(session.history().len(), 2);
         server.await.unwrap();
+    }
+
+    #[cfg(feature = "bge-m3")]
+    #[test]
+    fn browser_session_uses_bge_m3_when_weights_available() {
+        let session = BrowserSession::new().unwrap();
+        let dir = crate::rag::bge_m3::resolve_model_dir();
+        if crate::rag::bge_m3::model_files_available(&dir) {
+            assert_eq!(
+                session.embedder.model_id(),
+                crate::rag::bge_m3::BGE_M3_MODEL_ID
+            );
+            assert_eq!(session.embedder.dimensions(), 1024);
+            // Construction must stay lazy: no ONNX session until embedding.
+            let embedder = crate::rag::bge_m3::BgeM3Embedder::new(&dir);
+            assert!(!embedder.is_initialized());
+        } else {
+            assert_eq!(session.embedder.model_id(), "hashing-fallback-v1");
+        }
     }
 }

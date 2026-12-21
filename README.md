@@ -14,7 +14,8 @@ Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON 
 | Level | Feature flag | What is implemented | Key modules |
 | :--- | :--- | :--- | :--- |
 | **Tier 1 — Core MVP (`v0.1.0`)** | default (no features) | `<CMD>/<REP>/<DONE>` protocol, ~300-token BIOS prompt, dual CLI/`--mcp-server` entrypoint, 4-layer `LoopGuard`, `>3.6 KB` spill to `.tmcp_tmp/`, async `TaskManager`, `load_cat` for `db/web/git/sys/net/fs/mcp`, lazy stdio MCP multiplexer, in-RAM BM25 web/code filtering | `src/main.rs`, `protocol.rs`, `guard.rs`, `worker.rs`, `tools/mod.rs`, `mcp_mux/mod.rs`, `fs_rag/mod.rs` |
-| **Obscura + RAG (`v0.2.0`)** | `web-rag` | Lean embedded browser core (no `obscura-cli`, no CDP): async `reqwest` net with browser UA/timeouts/redirects/streaming bytes, pure-Rust DOM arena parser removing `script/style/nav/footer/svg/ads`, embedded JSON state extractor (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const`), RAM cookie/session state, `tokio::sync::mpsc` stream into pure-Rust chunker + BM25 + Reciprocal Rank Fusion, injectable `ChunkEmbedder` seam for `bge-m3` (`HashingEmbedder` fallback) | `src/obscura/{net,dom,js,browser}.rs`, `src/rag/{chunker,bm25,rrf,pipeline}.rs` |
+| **Obscura + RAG (`v0.2.0`)** | `web-rag` | Lean embedded browser core (no `obscura-cli`, no CDP): async `reqwest` net with browser UA/timeouts/redirects/streaming bytes, pure-Rust DOM arena parser removing `script/style/nav/footer/svg/ads`, embedded JSON state extractor (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const`), RAM cookie/session state, `tokio::sync::mpsc` stream into pure-Rust chunker + BM25 + Reciprocal Rank Fusion, injectable `ChunkEmbedder` seam (`HashingEmbedder` fallback) | `src/obscura/{net,dom,js,browser}.rs`, `src/rag/{chunker,bm25,rrf,pipeline}.rs` |
+| **Semantic `bge-m3` (`v0.2.x`)** | `bge-m3` (implies `web-rag`) | Optional lazy CPU INT8 ONNX embedder (`BAAI/bge-m3`, 1024-dim CLS + L2 normalization, 0 VRAM): ONNX Runtime session loads on first `embed_batch` in a process-wide `OnceLock`, automatically wired into `BrowserSession::new()` when weights exist, graceful fallback to 1024-dim `HashingEmbedder`; model dir via `ZTMCP_BGE_M3_DIR` (default `~/.cache/ztmcp/models/bge-m3`), opt-in download with `ZTMCP_BGE_M3_DOWNLOAD=1` | `src/rag/bge_m3.rs`, `src/obscura/browser.rs` |
 | **Tier 2 Zero-Text scaffold (`v0.3.0`)** | `zero-text` | Control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` and spoiler headers `[WEB]`, `[FS]`, `[DB]`, `[SYS]`; pure-Rust lock-free MPMC `SharedRingBuffer` of raw `u32` tokens with atomic `head`/`tail`, per-cell sequence numbers and cache-line padding (no `unsafe`, no heavy deps); `KvRollbackPoint { pos_start, recurrent_state_hash }`; speculative-decoding interception state machine (`PauseAndSnapshot` → `ExecuteTool` → `RollbackAndInject`); `ZeroTextHarness` + `TokenEncoder` seam (`ByteFallbackEncoder`, native Basalt/Strata tokenizer interface); `DeltaNetStateSnapshot` and `BasaltHookAction::RollbackAndPrefill`; C ABI header `include/ztmcp_zero_text.h` with `#[repr(C)]` FFI for the C++ sampler hook | `src/zero_text/{mod,harness,ffi}.rs`, `include/ztmcp_zero_text.h` |
 
 `web-rag` and `zero-text` are independent Cargo features and compile cleanly together. The default v0.1.0 build stays lean and unchanged in behavior.
@@ -71,6 +72,17 @@ Inside an MCP `tools/call` (`tmcp_exec`), or the CLI agent, call:
 ```text
 web_fetch { url: "https://example.com/article", query: "your topic keywords" }
 ```
+
+### Semantic `bge-m3` embedder (`bge-m3`)
+
+```bash
+# Model files: ~/.cache/ztmcp/models/bge-m3/{model_quantized.onnx,tokenizer.json}
+# Override dir with ZTMCP_BGE_M3_DIR, or allow auto-download with ZTMCP_BGE_M3_DOWNLOAD=1.
+cargo test --features "web-rag bge-m3"
+cargo build --release --features "web-rag bge-m3"
+```
+
+`BrowserSession::new()` uses the lazy CPU ONNX `BAAI/bge-m3` embedder when weights are present and falls back to `HashingEmbedder` otherwise; the model is never loaded until the first semantic ranking call.
 
 ### Zero-Text foundation (`zero-text`)
 

@@ -14,10 +14,13 @@ crate-type = ["cdylib", "rlib"]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "=0.12.9", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "=0.12.9", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 uuid = { version = "=1.11.0", features = ["v4"] }
+ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "download-binaries", "copy-dylibs"] }
+tokenizers = { version = "=0.21.4", optional = true, default-features = false, features = ["fancy-regex"] }
 
 [features]
 default = []
 web-rag = []
 zero-text = []
+bge-m3 = ["web-rag", "dep:ort", "dep:tokenizers"]
