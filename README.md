@@ -13,7 +13,7 @@ Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON 
 
 | Level | Feature flag | What is implemented | Key modules |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 — Core MVP (`v0.1.0`)** | default (no features) | `<CMD>/<REP>/<DONE>` protocol, ~300-token BIOS prompt, dual CLI/`--mcp-server` entrypoint, 4-layer `LoopGuard`, `>3.6 KB` spill to `.tmcp_tmp/`, async `TaskManager`, `load_cat` for `db/web/git/sys/net/fs/mcp`, lazy stdio MCP multiplexer, in-RAM BM25 web/code filtering | `src/main.rs`, `protocol.rs`, `guard.rs`, `worker.rs`, `tools/mod.rs`, `mcp_mux/mod.rs`, `fs_rag/mod.rs` |
+| **Tier 1 — Core MVP (`v0.1.0`)** | default (no features) | `<CMD>/<REP>/<DONE>` protocol, clear self-contained ~600-token Core BIOS prompt, dual CLI/`--mcp-server` entrypoint, 4-layer `LoopGuard`, `>3.6 KB` spill to `.tmcp_tmp/`, async `TaskManager`, `load_cat` for `db/web/git/sys/net/fs/mcp`, lazy stdio MCP multiplexer, in-RAM BM25 web/code filtering | `src/main.rs`, `protocol.rs`, `guard.rs`, `worker.rs`, `tools/mod.rs`, `mcp_mux/mod.rs`, `fs_rag/mod.rs` |
 | **Obscura + RAG (`v0.2.0`)** | `web-rag` | Lean embedded browser core (no `obscura-cli`, no CDP): async `reqwest` net with browser UA/timeouts/redirects/streaming bytes, pure-Rust DOM arena parser removing `script/style/nav/footer/svg/ads`, embedded JSON state extractor (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const`), RAM cookie/session state, `tokio::sync::mpsc` stream into pure-Rust chunker + BM25 + Reciprocal Rank Fusion, injectable `ChunkEmbedder` seam (`HashingEmbedder` fallback) | `src/obscura/{net,dom,js,browser}.rs`, `src/rag/{chunker,bm25,rrf,pipeline}.rs` |
 | **Semantic `bge-m3` (`v0.2.x`)** | `bge-m3` (implies `web-rag`) | Optional lazy CPU INT8 ONNX embedder (`BAAI/bge-m3`, 1024-dim CLS + L2 normalization, 0 VRAM): ONNX Runtime session loads on first `embed_batch` in a process-wide `OnceLock`, automatically wired into `BrowserSession::new()` when weights exist, graceful fallback to 1024-dim `HashingEmbedder`; model dir via `ZTMCP_BGE_M3_DIR` (default `~/.cache/ztmcp/models/bge-m3`), opt-in download with `ZTMCP_BGE_M3_DOWNLOAD=1` | `src/rag/bge_m3.rs`, `src/obscura/browser.rs` |
 | **Tier 2 Zero-Text scaffold (`v0.3.0`)** | `zero-text` | Control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` and spoiler headers `[WEB]`, `[FS]`, `[DB]`, `[SYS]`; pure-Rust lock-free MPMC `SharedRingBuffer` of raw `u32` tokens with atomic `head`/`tail`, per-cell sequence numbers and cache-line padding (no `unsafe`, no heavy deps); `KvRollbackPoint { pos_start, recurrent_state_hash }`; speculative-decoding interception state machine (`PauseAndSnapshot` → `ExecuteTool` → `RollbackAndInject`); `ZeroTextHarness` + `TokenEncoder` seam (`ByteFallbackEncoder`, native Basalt/Strata tokenizer interface); `DeltaNetStateSnapshot` and `BasaltHookAction::RollbackAndPrefill`; C ABI header `include/ztmcp_zero_text.h` with `#[repr(C)]` FFI for the C++ sampler hook | `src/zero_text/{mod,harness,ffi}.rs`, `include/ztmcp_zero_text.h` |
@@ -114,6 +114,23 @@ top-5: compact pages get `5` chunks / `1500 B`, while heavy pages, large domains
 or multi-aspect queries get `9` chunks / `3000 B`. A per-host profile is cached
 in `.tmcp_tmp/domain_profiles.json` and the chosen mode is shown in the
 `web_fetch_zt` header as `budget=9/3000B`.
+
+### Adaptive dense cascade and RAM page cache (`web-rag` / `bge-m3`)
+
+To keep semantic ranking fast on very large pages, neural embeddings are only
+computed for an adaptive candidate subset:
+
+- `total_chunks <= 32` — embed all chunks;
+- `total_chunks > 32` — `cap = (32 + total_chunks / 10).clamp(40, 96)`; the
+  first 8 chunks (lead/infobox/summary) are always included, and the remaining
+  slots go to the best BM25 chunks with a light positional bonus
+  `1.0 + 0.15 / (1.0 + chunk_id / 20.0)`. All other chunks still participate in
+  RRF through their BM25 score.
+
+Parsed pages and computed chunk embeddings are kept in a process-wide in-RAM
+LRU cache of the 8 most recent URLs with a 300-second TTL. A follow-up
+`web_fetch` for the same URL with refined keywords reuses the parsed page and
+already computed embeddings without re-downloading or re-embedding them.
 
 | Variable | Effect |
 | :--- | :--- |

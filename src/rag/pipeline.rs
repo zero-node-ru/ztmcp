@@ -48,6 +48,125 @@ pub struct RagIndex {
     bm25: Bm25Index,
 }
 
+/// Adaptive dense-embedding cascade parameters.
+pub const DENSE_CANDIDATE_SMALL_LIMIT: usize = 32;
+pub const DENSE_CANDIDATE_LEAD_CHUNKS: usize = 8;
+pub const DENSE_CANDIDATE_MIN: usize = 40;
+pub const DENSE_CANDIDATE_MAX: usize = 96;
+
+/// Floating budget of chunks that receive a neural embedding.
+///
+/// Small pages (`<= 32` chunks) are embedded completely. Larger pages embed
+/// only a bounded candidate window so a 700-chunk article does not trigger
+/// hundreds of BGE-M3 forward passes; all remaining chunks still participate
+/// in RRF through their BM25 score.
+pub fn dense_candidate_cap(total_chunks: usize) -> usize {
+    if total_chunks <= DENSE_CANDIDATE_SMALL_LIMIT {
+        total_chunks
+    } else {
+        (32 + total_chunks / 10).clamp(DENSE_CANDIDATE_MIN, DENSE_CANDIDATE_MAX)
+    }
+}
+
+/// Pick chunk ids to embed: always the first 8 chunks (lead/infobox/summary),
+/// then the best BM25 chunks with a light positional bonus favouring the
+/// beginning of the document.
+pub fn select_dense_candidates(chunks: &[RagChunk], query: &str) -> Vec<usize> {
+    let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
+    let bm25 = Bm25Index::new(&texts);
+    select_dense_candidates_with_bm25(chunks.len(), &bm25, query)
+}
+
+fn select_dense_candidates_with_bm25(
+    total_chunks: usize,
+    bm25: &Bm25Index,
+    query: &str,
+) -> Vec<usize> {
+    if total_chunks == 0 {
+        return Vec::new();
+    }
+    if total_chunks <= DENSE_CANDIDATE_SMALL_LIMIT {
+        return (0..total_chunks).collect();
+    }
+    let cap = dense_candidate_cap(total_chunks).min(total_chunks);
+    let mut chosen = vec![false; total_chunks];
+    let mut ids = Vec::with_capacity(cap);
+    for id in 0..DENSE_CANDIDATE_LEAD_CHUNKS.min(total_chunks) {
+        chosen[id] = true;
+        ids.push(id);
+    }
+    let mut scored: Vec<(usize, f64)> = bm25
+        .search(query)
+        .into_iter()
+        .filter(|(id, _)| *id < total_chunks && !chosen[*id])
+        .map(|(id, score)| {
+            let positional_bonus = 1.0 + 0.15 / (1.0 + id as f64 / 20.0);
+            (id, score * positional_bonus)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (id, _) in scored {
+        if ids.len() >= cap {
+            break;
+        }
+        chosen[id] = true;
+        ids.push(id);
+    }
+    // If BM25 had fewer positive hits than the cap, fill remaining slots with
+    // the earliest unselected chunks so the candidate window stays stable.
+    for id in 0..total_chunks {
+        if ids.len() >= cap {
+            break;
+        }
+        if !chosen[id] {
+            chosen[id] = true;
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids
+}
+
+/// Embed only the adaptive candidate subset of `index.chunks`, reusing any
+/// embeddings already present on chunks (for example from the RAM page cache).
+/// Returns the number of newly embedded chunks.
+pub fn embed_dense_candidates(
+    index: &mut RagIndex,
+    embedder: &dyn ChunkEmbedder,
+    query: &str,
+) -> Result<usize, String> {
+    let candidate_ids = select_dense_candidates(&index.chunks, query);
+    let mut missing_ids = Vec::new();
+    let mut missing_texts = Vec::new();
+    for id in candidate_ids {
+        if index.chunks.get(id).map(|c| c.embedding.is_none()).unwrap_or(false) {
+            missing_ids.push(id);
+            missing_texts.push(index.chunks[id].text.clone());
+        }
+    }
+    if missing_texts.is_empty() {
+        return Ok(0);
+    }
+    let embeddings = embedder.embed_batch(&missing_texts)?;
+    if embeddings.len() != missing_texts.len() {
+        return Err(format!(
+            "embedder returned {} vectors for {} candidate chunks",
+            embeddings.len(),
+            missing_texts.len()
+        ));
+    }
+    for (id, embedding) in missing_ids.into_iter().zip(embeddings.into_iter()) {
+        if let Some(chunk) = index.chunks.get_mut(id) {
+            chunk.embedding = Some(embedding);
+        }
+    }
+    Ok(missing_texts.len())
+}
+
 /// Markers that almost always signal navigation, aggregator chrome or legal
 /// boilerplate rather than the article body.
 const BOILERPLATE_MARKERS: &[&str] = &[
@@ -424,12 +543,15 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
 }
 
 /// Streaming in-memory pipeline:
-/// `source_rx -> extractor -> chunker -> micro-batch embedder -> RagIndex`.
-/// All stages are connected through bounded `tokio::sync::mpsc` channels.
+/// `source_rx -> extractor -> chunker -> BM25 candidate cascade -> embedder -> RagIndex`.
+/// All chunks are collected first, then only the adaptive dense candidate
+/// subset (lead 8 + BM25 top up to `dense_candidate_cap(total_chunks)`) is
+/// passed to `embedder.embed_batch`.
 pub async fn build_index_from_stream(
     extractor: Arc<dyn ArenaTextExtractor>,
     embedder: Arc<dyn ChunkEmbedder>,
     mut source_rx: mpsc::Receiver<String>,
+    query: &str,
     cfg: StreamConfig,
 ) -> Result<RagIndex, String> {
     let chunk_cfg = cfg.chunk.clone();
@@ -448,81 +570,24 @@ pub async fn build_index_from_stream(
         }
     });
 
-    let batch_size = cfg.embed_batch.max(1);
-    let flush_delay = Duration::from_millis(cfg.flush_ms.max(1));
     let mut chunks: Vec<RagChunk> = Vec::new();
-    let mut buffer: Vec<String> = Vec::with_capacity(batch_size);
     let mut next_id = 0usize;
-
-    loop {
-        let next = if buffer.is_empty() {
-            chunk_rx.recv().await
-        } else {
-            match timeout(flush_delay, chunk_rx.recv()).await {
-                Ok(v) => v,
-                Err(_) => {
-                    flush_batch(&*embedder, &mut buffer, &mut next_id, &mut chunks)?;
-                    continue;
-                }
-            }
-        };
-
-        match next {
-            Some(chunk) => {
-                buffer.push(chunk);
-                if buffer.len() >= batch_size {
-                    while buffer.len() < batch_size {
-                        match chunk_rx.try_recv() {
-                            Ok(c) => buffer.push(c),
-                            Err(_) => break,
-                        }
-                    }
-                    flush_batch(&*embedder, &mut buffer, &mut next_id, &mut chunks)?;
-                }
-            }
-            None => {
-                if !buffer.is_empty() {
-                    flush_batch(&*embedder, &mut buffer, &mut next_id, &mut chunks)?;
-                }
-                break;
-            }
-        }
+    while let Some(text) = chunk_rx.recv().await {
+        chunks.push(RagChunk {
+            id: next_id,
+            text,
+            embedding: None,
+        });
+        next_id += 1;
     }
 
     producer
         .await
         .map_err(|e| format!("extractor task join error: {}", e))?;
 
-    Ok(RagIndex::from_chunks(chunks))
-}
-
-fn flush_batch(
-    embedder: &dyn ChunkEmbedder,
-    buffer: &mut Vec<String>,
-    next_id: &mut usize,
-    out: &mut Vec<RagChunk>,
-) -> Result<(), String> {
-    if buffer.is_empty() {
-        return Ok(());
-    }
-    let batch = std::mem::take(buffer);
-    let embeddings = embedder.embed_batch(&batch)?;
-    if embeddings.len() != batch.len() {
-        return Err(format!(
-            "embedder returned {} vectors for {} chunks",
-            embeddings.len(),
-            batch.len()
-        ));
-    }
-    for (text, embedding) in batch.into_iter().zip(embeddings.into_iter()) {
-        out.push(RagChunk {
-            id: *next_id,
-            text,
-            embedding: Some(embedding),
-        });
-        *next_id += 1;
-    }
-    Ok(())
+    let mut index = RagIndex::from_chunks(chunks);
+    embed_dense_candidates(&mut index, &*embedder, query)?;
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -541,6 +606,7 @@ mod tests {
     struct CountingEmbedder {
         inner: HashingEmbedder,
         batches: AtomicUsize,
+        embedded: AtomicUsize,
     }
 
     impl CountingEmbedder {
@@ -548,6 +614,7 @@ mod tests {
             Self {
                 inner: HashingEmbedder::default(),
                 batches: AtomicUsize::new(0),
+                embedded: AtomicUsize::new(0),
             }
         }
     }
@@ -563,6 +630,7 @@ mod tests {
 
         fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
             self.batches.fetch_add(1, Ordering::SeqCst);
+            self.embedded.fetch_add(texts.len(), Ordering::SeqCst);
             self.inner.embed_batch(texts)
         }
     }
@@ -765,14 +833,15 @@ mod tests {
         };
         let extractor: Arc<dyn ArenaTextExtractor> = Arc::new(MockExtractor);
         let embedder_dyn: Arc<dyn ChunkEmbedder> = embedder.clone();
-        let index = build_index_from_stream(extractor, embedder_dyn, rx, cfg)
+        let query = "rust browser text extraction";
+        let index = build_index_from_stream(extractor, embedder_dyn, rx, query, cfg)
             .await
             .unwrap();
 
         assert_eq!(index.len(), 3);
         assert!(embedder.batches.load(Ordering::SeqCst) >= 1);
+        assert_eq!(embedder.embedded.load(Ordering::SeqCst), 3);
 
-        let query = "rust browser text extraction";
         let q_emb = embedder.embed_batch(&[query.to_string()]).unwrap().remove(0);
         let ranked = index.rank(query, Some(&q_emb), 2, 60.0);
         assert!(!ranked.is_empty());
@@ -787,10 +856,123 @@ mod tests {
         drop(tx);
         let extractor: Arc<dyn ArenaTextExtractor> = Arc::new(MockExtractor);
         let embedder: Arc<dyn ChunkEmbedder> = Arc::new(HashingEmbedder::default());
-        let index = build_index_from_stream(extractor, embedder, rx, StreamConfig::default())
-            .await
-            .unwrap();
+        let index = build_index_from_stream(
+            extractor,
+            embedder,
+            rx,
+            "anything",
+            StreamConfig::default(),
+        )
+        .await
+        .unwrap();
         assert!(index.is_empty());
         assert!(index.rank("anything", None, 5, 60.0).is_empty());
+    }
+
+    #[test]
+    fn dense_candidate_cap_is_floating_and_bounded() {
+        assert_eq!(dense_candidate_cap(0), 0);
+        assert_eq!(dense_candidate_cap(1), 1);
+        assert_eq!(dense_candidate_cap(32), 32);
+        // Above 32 chunks the cap floats with page size and clamps to [40, 96].
+        assert_eq!(dense_candidate_cap(33), 40);
+        assert_eq!(dense_candidate_cap(80), 40);
+        assert_eq!(dense_candidate_cap(100), 42);
+        assert_eq!(dense_candidate_cap(400), 72);
+        assert_eq!(dense_candidate_cap(600), 92);
+        assert_eq!(dense_candidate_cap(640), 96);
+        assert_eq!(dense_candidate_cap(1000), 96);
+        assert_eq!(dense_candidate_cap(100_000), 96);
+    }
+
+    #[test]
+    fn dense_candidates_always_keep_first_eight_chunks() {
+        let mut chunks: Vec<RagChunk> = (0..100)
+            .map(|id| RagChunk {
+                id,
+                text: if id < 8 {
+                    format!("lead summary infobox chunk {id}")
+                } else if id == 50 {
+                    "needle rare exact fact 1642".to_string()
+                } else {
+                    format!("filler body chunk {id} with unrelated words")
+                },
+                embedding: None,
+            })
+            .collect();
+        chunks[50].text = "needle rare exact fact 1642".to_string();
+        let selected = select_dense_candidates(&chunks, "needle");
+        assert_eq!(selected.len(), dense_candidate_cap(100));
+        for id in 0..8 {
+            assert!(selected.contains(&id), "lead chunk {id} was dropped: {selected:?}");
+        }
+        assert!(selected.contains(&50), "BM25 hit 50 was dropped: {selected:?}");
+        assert!(selected.iter().any(|id| *id >= 8));
+    }
+
+    #[test]
+    fn embed_dense_candidates_reuses_existing_embeddings() {
+        let chunks: Vec<RagChunk> = (0..60)
+            .map(|id| RagChunk {
+                id,
+                text: if id == 40 {
+                    "needle rare fact".to_string()
+                } else {
+                    format!("body chunk {id} filler")
+                },
+                embedding: None,
+            })
+            .collect();
+        let mut index = RagIndex::from_chunks(chunks);
+        let embedder = CountingEmbedder::new();
+        let first = embed_dense_candidates(&mut index, &embedder, "needle").unwrap();
+        let expected = dense_candidate_cap(60);
+        assert_eq!(first, expected);
+        assert_eq!(embedder.embedded.load(Ordering::SeqCst), expected);
+        let second = embed_dense_candidates(&mut index, &embedder, "needle").unwrap();
+        assert_eq!(second, 0, "cached chunk embeddings must not be recomputed");
+        assert_eq!(embedder.embedded.load(Ordering::SeqCst), expected);
+    }
+
+    #[tokio::test]
+    async fn streaming_pipeline_embeds_only_adaptive_candidates() {
+        let mut docs = Vec::new();
+        for id in 0..100 {
+            if id < 8 {
+                docs.push(format!("lead infobox summary {id}"));
+            } else if id == 75 {
+                docs.push("needle rare exact fact".to_string());
+            } else {
+                docs.push(format!("filler chunk {id} body"));
+            }
+        }
+        let (tx, rx) = mpsc::channel::<String>(4);
+        let payload = docs.join(" || ");
+        tokio::spawn(async move {
+            let _ = tx.send(payload).await;
+        });
+        let cfg = StreamConfig {
+            chunk: ChunkConfig { max_chars: 200, overlap_chars: 20 },
+            embed_batch: 2,
+            flush_ms: 5,
+            channel_capacity: 8,
+        };
+        let embedder = Arc::new(CountingEmbedder::new());
+        let extractor: Arc<dyn ArenaTextExtractor> = Arc::new(MockExtractor);
+        let embedder_dyn: Arc<dyn ChunkEmbedder> = embedder.clone();
+        let index = build_index_from_stream(extractor, embedder_dyn, rx, "needle", cfg)
+            .await
+            .unwrap();
+        assert_eq!(index.len(), 100);
+        let expected = dense_candidate_cap(100);
+        assert_eq!(embedder.embedded.load(Ordering::SeqCst), expected);
+        for id in 0..8 {
+            assert!(index.chunks()[id].embedding.is_some(), "lead {id} not embedded");
+        }
+        assert!(index.chunks()[75].embedding.is_some(), "BM25 hit not embedded");
+        assert!(
+            index.chunks().iter().filter(|c| c.embedding.is_none()).count() >= 50,
+            "most of a 100-chunk page must stay lexical-only"
+        );
     }
 }

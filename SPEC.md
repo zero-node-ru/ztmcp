@@ -14,7 +14,7 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 3. **Text-Layer Bottleneck in Local Inference:** In local LLM engines, forcing the model to generate UTF-8 text/JSON for internal tool calls, detokenizing it, parsing JSON, and re-tokenizing results wastes compute and pollutes the KV-cache with intermediate noise.
 
 **ztMCP** solves this through a **Two-Tier Architecture**:
-- **Tier 1 (Universal Wire Protocol & Rust Daemon):** A drop-in, ultra-compact Rust-signature & XML-tag protocol that reduces static prompt overhead by **75–90%** (~300 tokens) and works immediately with any cloud LLM (Claude, GPT, Gemini) or local runner (Ollama, vLLM, llama.cpp), as well as standard IDEs (Cursor, VS Code, Claude Desktop) via a single `--mcp-server` bridge.
+- **Tier 1 (Universal Wire Protocol & Rust Daemon):** A drop-in, ultra-compact Rust-signature & XML-tag protocol that reduces static prompt overhead by **75–90%** (a clear self-contained Core BIOS of ~600 tokens instead of thousands of JSON-schema tokens) and works immediately with any cloud LLM (Claude, GPT, Gemini) or local runner (Ollama, vLLM, llama.cpp), as well as standard IDEs (Cursor, VS Code, Claude Desktop) via a single `--mcp-server` bridge.
 - **Tier 2 (Native Zero-Text / Token-Level Engine):** A direct C++/Rust FFI/IPC integration into local inference engines (such as **Basalt / Strata**) using raw `u32` token IDs, Zero-Copy shared memory (`rkyv`), **KV-Cache & Recurrent State-Snapshot Rollback**, and a streaming headless browser/RAG pipeline (**Obscura**).
 
 ---
@@ -22,7 +22,7 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 ## 2. Tier 1 Specification: Compact Signature Wire & Rust Daemon
 
 ### 2.1. Prompt Footprint ("BIOS + Lazy Loading")
-Instead of dumping all tool schemas upfront, the system prompt contains only a minimal **Core BIOS (~300 tokens)** listing compact Rust-like enum signatures and two discovery primitives:
+Instead of dumping all tool schemas upfront, the system prompt contains a clear, self-contained **Core BIOS (~600 tokens)** that explains the key commands (`web_fetch`, `code_outline`, `code_search`, `read_file`, `edit_file`, `run_cmd`, `spawn_task`, `task_status`, `load_cat`, `mcp_call`, `load_skill`), explains that `web_fetch` returns already filtered DOM/JS facts, and instructs the model to finish in `<DONE>...</DONE>` as soon as facts are available (with at most one refined follow-up `web_fetch` for a huge page). It also lists the discovery primitives:
 - `load_cat { cat: String }` — dynamically injects compact signatures for a specific domain (`db`, `web`, `git`, `sys`, `net`, `fs`, `mcp`, or `mcp:<server>` for an external stdio MCP server configured in `ZTMCP_MCP_CONFIG` / `.tmcp_tmp/mcp_servers.json`).
 - `load_skill { name: String }` — loads high-level multi-step playbooks/workflows on demand.
 
@@ -76,8 +76,9 @@ To prevent intermediate tool schemas, raw search queries, and rejected noise fro
 - **Lean Library Integration:** Strips out `obscura-cli` and `obscura-cdp`, linking directly to core Rust crates (`browser`, `dom`, `net`, `js`).
 - **Zero-Copy Pipeline (`tokio::sync::mpsc`):**
   1. **DOM Arena Traversal:** Extracts clean text nodes directly from the DOM arena without intermediate string allocations.
-  2. **Micro-Batched Embedding:** Streams chunks into a lazy-loaded ONNX/Candle embedder (`bge-m3`).
-  3. **Hybrid Scoring (SIMD + BM25 RRF):** Ranks chunks via SIMD dot-product similarity fused with BM25 Reciprocal Rank Fusion, discarding irrelevant web noise in RAM before any tokens reach the LLM.
+  2. **Adaptive Micro-Batched Embedding:** Streams chunks into a lazy-loaded ONNX embedder (`bge-m3`), but embeds only a floating candidate budget (`<=32` all; otherwise `(32 + total/10).clamp(40, 96)` with the first 8 lead/infobox chunks always kept and the rest chosen by BM25 plus a positional bonus). Non-candidates remain in RRF via BM25.
+  3. **Hybrid Scoring (SIMD + BM25 RRF):** Ranks chunks via dot-product similarity fused with BM25 Reciprocal Rank Fusion, discarding irrelevant web noise in RAM before any tokens reach the LLM.
+  4. **In-RAM Page Cache:** An 8-entry LRU (`OnceLock<Mutex<...>>`, TTL 300 s) stores parsed pages and computed chunk embeddings so a refined `web_fetch` for the same URL does not re-download or re-embed the page.
 
 ---
 

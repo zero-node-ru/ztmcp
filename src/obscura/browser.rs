@@ -3,12 +3,14 @@ use super::js::{extract_embedded_data_from_arena, EmbeddedData, EmbeddedKind};
 use super::net::{HttpClient, NetConfig};
 use super::profile::{host_of, DomainProfiles, DEFAULT_PROFILE_PATH};
 use crate::rag::pipeline::{
-    build_index_from_stream, HashingEmbedder, RagIndex, RankedChunk, StreamConfig,
+    build_index_from_stream, embed_dense_candidates, HashingEmbedder, RagIndex, RankedChunk,
+    StreamConfig,
 };
 use crate::rag::{tokenize, ArenaTextExtractor, ChunkEmbedder};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub struct BrowserSession {
@@ -231,6 +233,65 @@ pub struct AdaptiveFacts {
     pub item_count: usize,
 }
 
+/// In-RAM LRU cache of parsed pages and their chunk embeddings.
+const PAGE_CACHE_CAPACITY: usize = 8;
+const PAGE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+struct CachedPage {
+    page: ParsedPage,
+    index: RagIndex,
+    item_count: usize,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+struct PageCache {
+    entries: Vec<(String, CachedPage)>,
+}
+
+impl PageCache {
+    fn get(&mut self, url: &str) -> Option<CachedPage> {
+        let now = Instant::now();
+        let pos = self.entries.iter().position(|(key, _)| key == url)?;
+        if now.duration_since(self.entries[pos].1.fetched_at) > PAGE_CACHE_TTL {
+            self.entries.remove(pos);
+            return None;
+        }
+        // Move the accessed entry to the most-recent end (LRU).
+        let entry = self.entries.remove(pos);
+        let cached = entry.1.clone();
+        self.entries.push(entry);
+        Some(cached)
+    }
+
+    fn put(&mut self, url: &str, page: ParsedPage, index: RagIndex, item_count: usize) {
+        self.entries.retain(|(key, _)| key != url);
+        self.entries.push((
+            url.to_string(),
+            CachedPage {
+                page,
+                index,
+                item_count,
+                fetched_at: Instant::now(),
+            },
+        ));
+        while self.entries.len() > PAGE_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn page_cache() -> &'static Mutex<PageCache> {
+    static CACHE: OnceLock<Mutex<PageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PageCache::default()))
+}
+
 #[derive(Debug, Default, Clone)]
 struct PassthroughTextExtractor;
 
@@ -393,18 +454,24 @@ pub fn fetch_and_filter_blocking(url: &str, query: &str) -> Result<String, Strin
     let query = query.to_string();
     block_on(async move {
         let mut session = BrowserSession::new()?;
-        let page = session.fetch_page(&url).await?;
+        let effective_query = effective_query(&query).to_string();
+        let (page, index, item_count) =
+            load_or_build_cached_index(&mut session, &url, &effective_query).await?;
         let path = profile_cache_path();
         let host = host_of(&page.final_url);
         let mut profiles = DomainProfiles::load(&path);
         let budget = AdaptiveBudget::for_page(
             page.blocks.len(),
             page.fetched_bytes,
-            &query,
+            &effective_query,
             profiles.is_large(&host),
         );
-        let (item_count, effective_query, ranked) =
-            rank_page_with_budget(&page, &query, budget, session.embedder.clone()).await?;
+        let ranked = rank_index_with_budget(
+            &index,
+            &effective_query,
+            budget,
+            session.embedder.as_ref(),
+        )?;
         profiles.record(
             &host,
             page.fetched_bytes,
@@ -451,18 +518,24 @@ async fn rank_page(
     rank_page_with_budget(page, query, budget, embedder).await
 }
 
-async fn rank_page_with_budget(
+fn effective_query(query: &str) -> &str {
+    if query.trim().is_empty() {
+        "main content"
+    } else {
+        query.trim()
+    }
+}
+
+async fn build_index_for_page(
     page: &ParsedPage,
     query: &str,
-    budget: AdaptiveBudget,
     embedder: Arc<dyn ChunkEmbedder>,
-) -> Result<(usize, String, Vec<RankedChunk>), String> {
+) -> Result<(usize, RagIndex), String> {
     let items = page.stream_items();
     let item_count = items.len();
     if items.is_empty() {
         return Err("web_fetch: no readable text extracted".to_string());
     }
-
     let (tx, rx) = mpsc::channel::<String>(64);
     tokio::spawn(async move {
         for item in items {
@@ -471,21 +544,29 @@ async fn rank_page_with_budget(
             }
         }
     });
-
     let extractor: Arc<dyn ArenaTextExtractor> = Arc::new(PassthroughTextExtractor);
-    let index = build_index_from_stream(extractor, embedder.clone(), rx, StreamConfig::default())
-        .await?;
+    let index = build_index_from_stream(
+        extractor,
+        embedder,
+        rx,
+        query,
+        StreamConfig::default(),
+    )
+    .await?;
     if index.is_empty() {
         return Err("web_fetch: no readable text extracted".to_string());
     }
+    Ok((item_count, index))
+}
 
-    let effective_query = if query.trim().is_empty() {
-        "main content"
-    } else {
-        query.trim()
-    };
+fn rank_index_with_budget(
+    index: &RagIndex,
+    query: &str,
+    budget: AdaptiveBudget,
+    embedder: &dyn ChunkEmbedder,
+) -> Result<Vec<RankedChunk>, String> {
     let query_embedding = embedder
-        .embed_batch(&[effective_query.to_string()])?
+        .embed_batch(&[query.to_string()])?
         .into_iter()
         .next();
     let max_chunks = budget.max_chunks.max(1);
@@ -493,10 +574,10 @@ async fn rank_page_with_budget(
     // no byte cap and no query-aspect novelty bonus (honest A/B).
     let legacy_fixed = budget.max_chunks == BASE_MAX_CHUNKS && budget.max_bytes == usize::MAX;
     let mut ranked = if legacy_fixed {
-        index.rank(effective_query, query_embedding.as_deref(), max_chunks, 60.0)
+        index.rank(query, query_embedding.as_deref(), max_chunks, 60.0)
     } else {
         index.rank_with_budget(
-            effective_query,
+            query,
             query_embedding.as_deref(),
             max_chunks,
             budget.max_bytes,
@@ -504,8 +585,48 @@ async fn rank_page_with_budget(
         )
     };
     if ranked.is_empty() {
-        ranked = fallback_top_chunks(&index, max_chunks);
+        ranked = fallback_top_chunks(index, max_chunks);
     }
+    Ok(ranked)
+}
+
+async fn load_or_build_cached_index(
+    session: &mut BrowserSession,
+    url: &str,
+    query: &str,
+) -> Result<(ParsedPage, RagIndex, usize), String> {
+    let cached = page_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get(url));
+    if let Some(mut cached) = cached {
+        // Reuse parsed page and every chunk embedding already computed for
+        // earlier queries; embed only new adaptive candidates.
+        embed_dense_candidates(&mut cached.index, session.embedder.as_ref(), query)?;
+        if let Ok(mut cache) = page_cache().lock() {
+            cache.put(url, cached.page.clone(), cached.index.clone(), cached.item_count);
+        }
+        return Ok((cached.page, cached.index, cached.item_count));
+    }
+
+    let page = session.fetch_page(url).await?;
+    let (item_count, index) = build_index_for_page(&page, query, session.embedder.clone()).await?;
+    if let Ok(mut cache) = page_cache().lock() {
+        cache.put(url, page.clone(), index.clone(), item_count);
+    }
+    Ok((page, index, item_count))
+}
+
+async fn rank_page_with_budget(
+    page: &ParsedPage,
+    query: &str,
+    budget: AdaptiveBudget,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<(usize, String, Vec<RankedChunk>), String> {
+    let effective_query = effective_query(query);
+    let (item_count, index) =
+        build_index_for_page(page, effective_query, embedder.clone()).await?;
+    let ranked = rank_index_with_budget(&index, effective_query, budget, embedder.as_ref())?;
     Ok((item_count, effective_query.to_string(), ranked))
 }
 
@@ -600,18 +721,24 @@ pub fn fetch_facts_adaptive_blocking(
     let query = query.to_string();
     block_on(async move {
         let mut session = BrowserSession::new()?;
-        let page = session.fetch_page(&url).await?;
+        let effective_query = effective_query(&query).to_string();
+        let (page, index, item_count) =
+            load_or_build_cached_index(&mut session, &url, &effective_query).await?;
         let path = profile_cache_path();
         let host = host_of(&page.final_url);
         let mut profiles = DomainProfiles::load(&path);
         let budget = AdaptiveBudget::for_page(
             page.blocks.len(),
             page.fetched_bytes,
-            &query,
+            &effective_query,
             profiles.is_large(&host),
         );
-        let (item_count, _, ranked) =
-            rank_page_with_budget(&page, &query, budget, session.embedder.clone()).await?;
+        let ranked = rank_index_with_budget(
+            &index,
+            &effective_query,
+            budget,
+            session.embedder.as_ref(),
+        )?;
         profiles.record(
             &host,
             page.fetched_bytes,
@@ -993,6 +1120,93 @@ mod tests {
         assert!(streamed.join(" ").contains("Cookie Page"));
         assert!(streamed.join(" ").contains("Session persisted in RAM"));
         assert_eq!(session.history().len(), 2);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn page_cache_is_lru_bounded_and_expires() {
+        let mut cache = PageCache::default();
+        for i in 0..9 {
+            let page = parsed_from_html(&format!("https://example.test/{i}"), "<html><body><p>cache</p></body></html>");
+            cache.put(
+                &format!("https://example.test/{i}"),
+                page,
+                RagIndex::from_chunks(Vec::new()),
+                1,
+            );
+        }
+        assert_eq!(cache.len(), 8);
+        assert!(cache.get("https://example.test/0").is_none(), "oldest entry must be evicted");
+        assert!(cache.get("https://example.test/1").is_some());
+        // Accessing entry 1 refreshed its LRU position; expire it via TTL.
+        if let Some((_, entry)) = cache
+            .entries
+            .iter_mut()
+            .find(|(url, _)| url == "https://example.test/1")
+        {
+            entry.fetched_at = Instant::now() - Duration::from_secs(301);
+        }
+        assert!(cache.get("https://example.test/1").is_none(), "stale entry must expire");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_web_fetch_reuses_ram_page_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_srv = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    break;
+                };
+                requests_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = "<html><body><h1>Alpha Fact</h1><p>Alpha cached page body about sensors and batteries.</p><h2>Beta Fact</h2><p>Beta secondary detail about temperature and pressure.</p></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{}/cached", addr);
+        let url1 = url.clone();
+        let first = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url1, "alpha sensors batteries")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(first.contains("Alpha"));
+        let url2 = url.clone();
+        let second = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url2, "beta temperature pressure")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(second.contains("Beta"));
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second web_fetch for the same URL must not hit the network"
+        );
         server.await.unwrap();
     }
 

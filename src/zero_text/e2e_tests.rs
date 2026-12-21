@@ -199,7 +199,9 @@ fn live_web_fetch_runs_through_shared_ring_buffer() {
     let addr = listener.local_addr().unwrap();
     let html = noisy_html.to_string();
     let server = std::thread::spawn(move || {
-        for _ in 0..2 {
+        // The second live fetch uses the same URL and must be served from the
+        // in-RAM parsed-page/embedding cache, so only one HTTP request arrives.
+        for _ in 0..1 {
             let (mut socket, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 4096];
