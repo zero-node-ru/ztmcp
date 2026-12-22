@@ -40,12 +40,10 @@ import subprocess
 import sys
 
 bin_path, tmp_dir = sys.argv[1], sys.argv[2]
-big_file = os.path.join(tmp_dir, "big_input.txt")
-with open(big_file, "w", encoding="utf-8") as f:
-    for i in range(150):
-        f.write(f"line {i:03d} ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 payload\n")
 
-big_cmd = f'read_file {{ path: "{big_file}", start_line: 1, end_line: 150 }}'
+# Use run_cmd for the spill test: read_file is intentionally bounded to ~3 KB
+# and therefore no longer spills even when asked for a large range.
+big_cmd = 'run_cmd { cmd: "yes ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 | head -n 120" }'
 requests = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
