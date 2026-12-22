@@ -32,7 +32,10 @@ impl LoopGuard {
             }
         }
         if self.consecutive_errors >= 3 {
-            return Err("LoopGuard circuit breaker tripped after 3 consecutive errors.".to_string());
+            // Trip for one turn so a malformed-argument streak cannot latch the
+            // session forever; the next call gets a fresh chance.
+            self.consecutive_errors = 0;
+            return Err("LoopGuard circuit breaker tripped after 3 consecutive errors; retry with correct syntax.".to_string());
         }
         if self.recent_window.len() == 8 {
             self.recent_window.pop_front();
@@ -55,8 +58,10 @@ pub fn guard_output(output: &str) -> String {
     if output.len() <= SPILL_THRESHOLD_BYTES {
         return output.to_string();
     }
-    let tmp_dir = Path::new(".tmcp_tmp");
-    let _ = fs::create_dir_all(tmp_dir);
+    let tmp_dir = std::env::current_dir()
+        .map(|cwd| cwd.join(".tmcp_tmp"))
+        .unwrap_or_else(|_| Path::new(".tmcp_tmp").to_path_buf());
+    let _ = fs::create_dir_all(&tmp_dir);
     let file_path = tmp_dir.join(format!("{}.out", Uuid::new_v4()));
     if fs::write(&file_path, output).is_ok() {
         let head: String = output.chars().take(600).collect();
@@ -83,6 +88,17 @@ mod tests {
         let out = guard_output(&payload);
         assert_eq!(out.len(), SPILL_THRESHOLD_BYTES);
         assert!(!out.contains("Output spilled"), "unexpected spill: {out}");
+    }
+
+    #[test]
+    fn circuit_breaker_recovers_after_one_blocked_turn() {
+        let mut guard = LoopGuard::new();
+        for i in 0..3 {
+            guard.check_and_record(&format!("bad_call {i}")).unwrap();
+            guard.record_outcome(true);
+        }
+        assert!(guard.check_and_record("retry_call").is_err());
+        assert!(guard.check_and_record("retry_call").is_ok());
     }
 
     #[test]

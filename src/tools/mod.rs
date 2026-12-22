@@ -16,14 +16,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             let start = extract_usize(args_str, "start_line").unwrap_or(1).max(1);
             let end = extract_usize(args_str, "end_line").unwrap_or(start + 120);
             let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            content
-                .lines()
-                .enumerate()
-                .skip(start - 1)
-                .take(end.saturating_sub(start) + 1)
-                .map(|(i, l)| format!("{}: {}", i + 1, l))
-                .collect::<Vec<_>>()
-                .join("\n")
+            read_file_window(&content, start, end)
         }
         "edit_file" => {
             let path = extract_field(args_str, "path").ok_or("Missing field: path")?;
@@ -111,10 +104,63 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
     Ok(guard_output(&output))
 }
 
+const READ_FILE_MAX_BYTES: usize = 3000;
+
+fn read_file_window(content: &str, start: usize, end: usize) -> String {
+    let mut out = String::new();
+    let mut last_line = start.saturating_sub(1);
+    let mut truncated = false;
+    for (idx, line) in content
+        .lines()
+        .enumerate()
+        .skip(start - 1)
+        .take(end.saturating_sub(start) + 1)
+    {
+        let lineno = idx + 1;
+        let mut rendered = format!("{}: {}", lineno, line);
+        if out.len() + rendered.len() + 1 > READ_FILE_MAX_BYTES {
+            if out.is_empty() {
+                let mut cut = READ_FILE_MAX_BYTES.min(rendered.len());
+                while cut > 0 && !rendered.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                rendered.truncate(cut);
+                out.push_str(&rendered);
+                out.push('\n');
+                last_line = lineno;
+                truncated = true;
+                break;
+            }
+            truncated = true;
+            break;
+        }
+        out.push_str(&rendered);
+        out.push('\n');
+        last_line = lineno;
+    }
+    if truncated {
+        out.push_str(&format!(
+            "[read_file truncated at line {}; continue with start_line: {}]",
+            last_line,
+            last_line + 1
+        ));
+    }
+    out
+}
+
 fn extract_field(args: &str, key: &str) -> Option<String> {
-    let rest = args[args.find(&format!("{}:", key))? + key.len() + 1..].trim_start();
-    let inner = rest.strip_prefix('"')?;
-    Some(inner[..inner.find('"')?].to_string())
+    let raw = extract_raw_field(args, key)?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(raw) {
+            return Some(parsed);
+        }
+        return Some(raw.trim_matches('"').to_string());
+    }
+    Some(raw.to_string())
 }
 
 fn extract_usize(args: &str, key: &str) -> Option<usize> {
@@ -314,4 +360,38 @@ fn normalize_compact_json(raw: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_file_window_is_bounded_and_has_continuation() {
+        let content = (1..=200)
+            .map(|i| format!("line {i} with some code payload"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = read_file_window(&content, 1, 200);
+        assert!(out.len() <= 3100, "{} bytes", out.len());
+        assert!(out.contains("1: line 1"), "{out}");
+        assert!(out.contains("continue with start_line:"), "{out}");
+    }
+
+    #[test]
+    fn extract_field_accepts_quoted_and_unquoted_values() {
+        assert_eq!(
+            extract_field(r#"{path: "/repo/a", query: "rollback KV"}"#, "query").as_deref(),
+            Some("rollback KV")
+        );
+        assert_eq!(
+            extract_field(r#"{path: /repo/a, query: ConversationCheckpoint}"#, "path").as_deref(),
+            Some("/repo/a")
+        );
+        assert_eq!(
+            extract_field(r#"{path: /repo/a, query: ConversationCheckpoint}"#, "query").as_deref(),
+            Some("ConversationCheckpoint")
+        );
+        assert_eq!(extract_field("{depth: 2}", "depth").as_deref(), Some("2"));
+    }
 }

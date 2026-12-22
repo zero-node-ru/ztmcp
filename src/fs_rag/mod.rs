@@ -5,10 +5,16 @@
 //! the shared `crate::bm25::Bm25Index`.
 
 use crate::bm25::{tokenize, Bm25Index};
-use std::collections::HashSet;
+#[cfg(feature = "bge-m3")]
+use crate::rag::pipeline::{cosine_similarity, dense_candidate_cap};
+#[cfg(feature = "bge-m3")]
+use crate::rag::rrf::rrf_fuse;
+#[cfg(feature = "bge-m3")]
+use crate::rag::ChunkEmbedder;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".tmcp_tmp"];
@@ -16,11 +22,21 @@ const TOP_K: usize = 6;
 const MAX_OUTPUT_BYTES: usize = 2800;
 const DEFINITION_BOOST: f64 = 1.35;
 const WINDOW_LINES: usize = 35;
+/// Fold a busy directory instead of printing hundreds of file lines even when
+/// an explicit depth would otherwise expand it.
+const MAX_DIR_LIST_ENTRIES: usize = 16;
 const MAX_BLOCK_LINES: usize = 45;
 const MAX_MAP_SYMBOLS: usize = 8;
 const AUTO_OUTLINE_DEPTH_THRESHOLD: usize = 40;
 const AUTO_OUTLINE_DEPTH: usize = 2;
 const FRAGMENT_CACHE_CAPACITY: usize = 4;
+#[cfg(feature = "bge-m3")]
+const DENSE_LEAD_FRAGMENTS: usize = 32;
+/// Code fragments are much longer than web chunks and BGE-M3 is CPU-only:
+/// keep lexical-hit reranking to a compact top slice; only the empty-BM25
+/// fallback expands to all 32 lead fragments.
+#[cfg(feature = "bge-m3")]
+const DENSE_RERANK_FRAGMENTS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Syntax {
@@ -118,7 +134,17 @@ struct CacheFingerprint {
 struct FragmentCacheEntry {
     key: PathBuf,
     fingerprint: CacheFingerprint,
-    fragments: Vec<Fragment>,
+    fragments: Arc<Vec<Fragment>>,
+    index: Arc<Bm25Index>,
+    embeddings: Arc<Mutex<HashMap<usize, Vec<f32>>>>,
+}
+
+#[derive(Clone)]
+struct SearchCorpus {
+    fragments: Arc<Vec<Fragment>>,
+    index: Arc<Bm25Index>,
+    #[cfg_attr(not(feature = "bge-m3"), allow(dead_code))]
+    embeddings: Arc<Mutex<HashMap<usize, Vec<f32>>>>,
 }
 
 #[cfg(test)]
@@ -129,7 +155,7 @@ fn fragment_cache() -> &'static Mutex<Vec<FragmentCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn get_cached_fragments(key: &Path, fingerprint: &CacheFingerprint) -> Option<Vec<Fragment>> {
+fn get_cached_search(key: &Path, fingerprint: &CacheFingerprint) -> Option<SearchCorpus> {
     let mut cache = fragment_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -139,14 +165,29 @@ fn get_cached_fragments(key: &Path, fingerprint: &CacheFingerprint) -> Option<Ve
         return None;
     }
     let entry = cache.remove(pos);
-    let fragments = entry.fragments.clone();
+    let corpus = SearchCorpus {
+        fragments: Arc::clone(&entry.fragments),
+        index: Arc::clone(&entry.index),
+        embeddings: Arc::clone(&entry.embeddings),
+    };
     cache.insert(0, entry);
     #[cfg(test)]
     CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    Some(fragments)
+    Some(corpus)
 }
 
-fn put_cached_fragments(key: PathBuf, fingerprint: CacheFingerprint, fragments: Vec<Fragment>) {
+fn put_cached_search(
+    key: PathBuf,
+    fingerprint: CacheFingerprint,
+    fragments: Arc<Vec<Fragment>>,
+    index: Arc<Bm25Index>,
+) -> SearchCorpus {
+    let embeddings = Arc::new(Mutex::new(HashMap::new()));
+    let corpus = SearchCorpus {
+        fragments: Arc::clone(&fragments),
+        index: Arc::clone(&index),
+        embeddings: Arc::clone(&embeddings),
+    };
     let mut cache = fragment_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -159,9 +200,95 @@ fn put_cached_fragments(key: PathBuf, fingerprint: CacheFingerprint, fragments: 
             key,
             fingerprint,
             fragments,
+            index,
+            embeddings,
         },
     );
     cache.truncate(FRAGMENT_CACHE_CAPACITY);
+    corpus
+}
+
+/// Split camelCase / snake_case / mixed alpha-digit identifiers into lowercase
+/// subwords (`LoopGuard` -> `loop`, `guard`; `decode_html_entities` ->
+/// `decode`, `html`, `entities`). Ordinary lowercase words emit nothing.
+fn split_identifier_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if raw.is_empty() {
+            continue;
+        }
+        let has_separator = raw.contains('_');
+        if !has_separator && !raw.chars().any(|c| c.is_uppercase() || c.is_ascii_digit()) {
+            continue;
+        }
+        for chunk in raw.split('_') {
+            if chunk.is_empty() {
+                continue;
+            }
+            let chars: Vec<char> = chunk.chars().collect();
+            let mut parts: Vec<&[char]> = Vec::new();
+            let mut start = 0usize;
+            for i in 1..chars.len() {
+                let prev = chars[i - 1];
+                let cur = chars[i];
+                let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                    || (prev.is_uppercase()
+                        && cur.is_uppercase()
+                        && i + 1 < chars.len()
+                        && chars[i + 1].is_lowercase())
+                    || (prev.is_alphabetic() && cur.is_ascii_digit())
+                    || (prev.is_ascii_digit() && cur.is_alphabetic());
+                if boundary {
+                    parts.push(&chars[start..i]);
+                    start = i;
+                }
+            }
+            parts.push(&chars[start..]);
+            let split = has_separator || parts.len() > 1;
+            if !split {
+                continue;
+            }
+            for part in parts {
+                if part.len() < 2 {
+                    continue;
+                }
+                let word: String = part.iter().collect::<String>().to_lowercase();
+                if word.chars().count() >= 2 {
+                    out.push(word);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn searchable_text(text: &str) -> String {
+    let words = split_identifier_words(text);
+    if words.is_empty() {
+        return text.to_string();
+    }
+    let extra: usize = words.iter().map(|w| w.len() + 1).sum();
+    let mut doc = String::with_capacity(text.len() + extra + 1);
+    doc.push_str(text);
+    doc.push('\n');
+    for word in words {
+        doc.push_str(&word);
+        doc.push(' ');
+    }
+    doc
+}
+
+fn expand_search_query(query: &str) -> String {
+    let words = split_identifier_words(query);
+    if words.is_empty() {
+        query.to_string()
+    } else {
+        format!("{} {}", query, words.join(" "))
+    }
+}
+
+fn build_search_index(fragments: &[Fragment]) -> Bm25Index {
+    Bm25Index::from_documents(fragments.iter().map(|f| searchable_text(&f.text)))
 }
 
 /// Extract a compact structural outline of a source file or directory tree.
@@ -280,7 +407,11 @@ fn collect_outline_entries(
                 .strip_prefix(root)
                 .unwrap_or(&entry.path())
                 .to_path_buf();
-            if child_depth >= max_depth {
+            let busy_dir = child_depth >= 1
+                && fs::read_dir(entry.path())
+                    .map(|rd| rd.filter_map(Result::ok).count() > MAX_DIR_LIST_ENTRIES)
+                    .unwrap_or(false);
+            if child_depth >= max_depth || busy_dir {
                 let display = format!("{}/", join_display(base, &rel));
                 let (files, lines) = summarize_text_tree(&entry.path())?;
                 out.push(format!("{} ({} files, {}L)", display, files, lines));
@@ -328,7 +459,225 @@ fn summarize_text_tree(dir: &Path) -> Result<(usize, usize), String> {
     Ok((file_count, line_count))
 }
 
-/// Search source files for semantically coherent code blocks with BM25.
+#[cfg(feature = "bge-m3")]
+struct FusedSearch {
+    ranked: Vec<(usize, f64)>,
+    bm25_scores: HashMap<usize, f64>,
+    dense_scores: HashMap<usize, f64>,
+}
+
+/// Adaptive dense candidate pool: BM25 top hits plus the first 32 fragments
+/// when lexical matches are scarce/empty (e.g. a Russian semantic query over
+/// English identifiers), capped by `dense_candidate_cap(total)`.
+#[cfg(feature = "bge-m3")]
+fn dense_candidate_ids(total: usize, bm25_ranked: &[(usize, f64)]) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let limit = if bm25_ranked.is_empty() {
+        DENSE_LEAD_FRAGMENTS
+    } else {
+        DENSE_RERANK_FRAGMENTS
+    };
+    let cap = dense_candidate_cap(total).min(total).min(limit);
+    let mut ids = Vec::with_capacity(cap);
+    let mut seen = HashSet::with_capacity(cap);
+    for (id, _) in bm25_ranked {
+        if ids.len() >= cap {
+            break;
+        }
+        if *id < total && seen.insert(*id) {
+            ids.push(*id);
+        }
+    }
+    if bm25_ranked.is_empty() {
+        for id in 0..total.min(DENSE_LEAD_FRAGMENTS) {
+            if ids.len() >= cap {
+                break;
+            }
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Keep dense inputs bounded so a huge minified fragment cannot make the
+/// tokenizer scan megabytes before BGE-M3's 512-token truncation.
+#[cfg(feature = "bge-m3")]
+const DENSE_TEXT_BYTES: usize = 2048;
+
+#[cfg(feature = "bge-m3")]
+fn dense_text(text: &str) -> String {
+    if text.len() <= DENSE_TEXT_BYTES {
+        return text.to_string();
+    }
+    let cut = floor_char_boundary(text, DENSE_TEXT_BYTES);
+    text[..cut].to_string()
+}
+
+#[cfg(feature = "bge-m3")]
+fn run_hybrid_search(
+    corpus: &SearchCorpus,
+    query: &str,
+    bm25_ranked: &[(usize, f64)],
+) -> Option<FusedSearch> {
+    let embedder = crate::rag::bge_m3::BgeM3Embedder::shared_default()?;
+    if !embedder.weights_available() {
+        return None;
+    }
+    let candidate_ids = dense_candidate_ids(corpus.fragments.len(), bm25_ranked);
+    if candidate_ids.is_empty() {
+        return None;
+    }
+
+    let mut missing_ids = Vec::new();
+    let mut missing_texts = Vec::new();
+    {
+        let cache = corpus
+            .embeddings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in &candidate_ids {
+            if !cache.contains_key(id) {
+                if let Some(fragment) = corpus.fragments.get(*id) {
+                    missing_ids.push(*id);
+                    missing_texts.push(dense_text(&fragment.text));
+                }
+            }
+        }
+    }
+    if !missing_texts.is_empty() {
+        let vectors = embedder.embed_batch(&missing_texts).ok()?;
+        if vectors.len() != missing_ids.len() {
+            return None;
+        }
+        let mut cache = corpus
+            .embeddings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (id, vector) in missing_ids.into_iter().zip(vectors.into_iter()) {
+            cache.insert(id, vector);
+        }
+    }
+
+    let query_vector = embedder
+        .embed_batch(&[dense_text(query)])
+        .ok()?
+        .into_iter()
+        .next()?;
+    let mut dense_ranked: Vec<(usize, f64)> = {
+        let cache = corpus
+            .embeddings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        candidate_ids
+            .iter()
+            .filter_map(|id| {
+                cache
+                    .get(id)
+                    .map(|vector| (*id, cosine_similarity(vector, &query_vector)))
+            })
+            .collect()
+    };
+    if dense_ranked.is_empty() {
+        return None;
+    }
+    dense_ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let fused = rrf_fuse(&[bm25_ranked.to_vec(), dense_ranked.clone()], 60.0);
+    let mut ranked: Vec<(usize, f64)> = fused
+        .into_iter()
+        .map(|(id, score)| {
+            let boosted = if corpus
+                .fragments
+                .get(id)
+                .map(|fragment| is_symbol_definition(&fragment.text))
+                .unwrap_or(false)
+            {
+                score * DEFINITION_BOOST
+            } else {
+                score
+            };
+            (id, boosted)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let bm25_scores: HashMap<usize, f64> = bm25_ranked.iter().copied().collect();
+    let dense_scores: HashMap<usize, f64> = dense_ranked.into_iter().collect();
+    Some(FusedSearch {
+        ranked,
+        bm25_scores,
+        dense_scores,
+    })
+}
+
+struct SelectedFragment<'a> {
+    fragment: &'a Fragment,
+    score: f64,
+    bm25: Option<f64>,
+    dense: Option<f64>,
+    tokens: HashSet<String>,
+}
+
+fn select_ranked<'a>(
+    fragments: &'a [Fragment],
+    ranked: &[(usize, f64)],
+    bm25_scores: Option<&HashMap<usize, f64>>,
+    dense_scores: Option<&HashMap<usize, f64>>,
+) -> Vec<SelectedFragment<'a>> {
+    let mut selected: Vec<SelectedFragment<'a>> = Vec::new();
+    let mut chosen_norms: HashSet<String> = HashSet::new();
+    for (idx, score) in ranked {
+        if selected.len() >= TOP_K {
+            break;
+        }
+        let Some(fragment) = fragments.get(*idx) else {
+            continue;
+        };
+        let norm = normalize_code(&fragment.text);
+        if norm.is_empty() || chosen_norms.contains(&norm) {
+            continue;
+        }
+        if selected.iter().any(|item| {
+            item.fragment.path == fragment.path
+                && overlap_ratio(
+                    item.fragment.start,
+                    item.fragment.end,
+                    fragment.start,
+                    fragment.end,
+                ) >= 0.5
+        }) {
+            continue;
+        }
+        let toks: HashSet<String> = tokenize(&fragment.text).into_iter().collect();
+        if selected.iter().any(|item| jaccard(&toks, &item.tokens) >= 0.85) {
+            continue;
+        }
+        chosen_norms.insert(norm);
+        selected.push(SelectedFragment {
+            fragment,
+            score: *score,
+            bm25: bm25_scores.and_then(|map| map.get(idx).copied()),
+            dense: dense_scores.and_then(|map| map.get(idx).copied()),
+            tokens: toks,
+        });
+    }
+    selected
+}
+
+/// Search source files for semantically coherent code blocks with BM25
+/// (identifier splitting + cached index) and, under `bge-m3` with weights,
+/// adaptive BGE-M3 + RRF hybrid reranking.
 pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     let query = query.trim();
     if query.is_empty() {
@@ -337,65 +686,59 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     let raw = if path.trim().is_empty() { "." } else { path.trim() };
     let target = Path::new(raw);
     let meta = fs::symlink_metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
-    let fragments = load_search_fragments(raw, target, &meta)?;
-    if fragments.is_empty() {
+    let corpus = load_search_corpus(raw, target, &meta)?;
+    if corpus.fragments.is_empty() {
         return Ok("No code matches found.".to_string());
     }
 
-    let docs: Vec<String> = fragments.iter().map(|f| f.text.clone()).collect();
-    let index = Bm25Index::new(&docs);
-    let mut ranked = index.search(query);
-    if ranked.is_empty() {
-        return Ok(format!("No code matches found for query: {}", query));
-    }
-    for (idx, score) in ranked.iter_mut() {
-        if let Some(fragment) = fragments.get(*idx) {
+    let expanded_query = expand_search_query(query);
+    let mut bm25_ranked = corpus.index.search(&expanded_query);
+    for (idx, score) in bm25_ranked.iter_mut() {
+        if let Some(fragment) = corpus.fragments.get(*idx) {
             if is_symbol_definition(&fragment.text) {
                 *score *= DEFINITION_BOOST;
             }
         }
     }
-    ranked.sort_by(|a, b| {
+    bm25_ranked.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let mut selected: Vec<(&Fragment, f64, HashSet<String>)> = Vec::new();
-    let mut chosen_norms: HashSet<String> = HashSet::new();
-    for (idx, score) in ranked {
-        if selected.len() >= TOP_K {
-            break;
+    #[cfg(feature = "bge-m3")]
+    {
+        if let Some(fused) = run_hybrid_search(&corpus, query, &bm25_ranked) {
+            let selected = select_ranked(
+                corpus.fragments.as_slice(),
+                &fused.ranked,
+                Some(&fused.bm25_scores),
+                Some(&fused.dense_scores),
+            );
+            if !selected.is_empty() {
+                return Ok(format_search_results(&selected, MAX_OUTPUT_BYTES));
+            }
         }
-        let Some(fragment) = fragments.get(idx) else {
-            continue;
-        };
-        let norm = normalize_code(&fragment.text);
-        if norm.is_empty() || chosen_norms.contains(&norm) {
-            continue;
-        }
-        if selected.iter().any(|(other, _, _)| {
-            other.path == fragment.path
-                && overlap_ratio(other.start, other.end, fragment.start, fragment.end) >= 0.5
-        }) {
-            continue;
-        }
-        let toks: HashSet<String> = tokenize(&fragment.text).into_iter().collect();
-        if selected.iter().any(|(_, _, prev)| jaccard(&toks, prev) >= 0.85) {
-            continue;
-        }
-        chosen_norms.insert(norm);
-        selected.push((fragment, score, toks));
     }
 
+    if bm25_ranked.is_empty() {
+        return Ok(format!("No code matches found for query: {}", query));
+    }
+    let bm25_scores: HashMap<usize, f64> = bm25_ranked.iter().copied().collect();
+    let selected = select_ranked(
+        corpus.fragments.as_slice(),
+        &bm25_ranked,
+        Some(&bm25_scores),
+        None,
+    );
     Ok(format_search_results(&selected, MAX_OUTPUT_BYTES))
 }
 
-fn load_search_fragments(
+fn load_search_corpus(
     raw: &str,
     target: &Path,
     meta: &fs::Metadata,
-) -> Result<Vec<Fragment>, String> {
+) -> Result<SearchCorpus, String> {
     let mut dir_files: Option<Vec<WalkedFile>> = None;
     let fingerprint = if meta.is_file() {
         let file_meta = fs::metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
@@ -416,7 +759,7 @@ fn load_search_fragments(
     };
 
     let key = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    if let Some(cached) = get_cached_fragments(&key, &fingerprint) {
+    if let Some(cached) = get_cached_search(&key, &fingerprint) {
         return Ok(cached);
     }
 
@@ -443,9 +786,9 @@ fn load_search_fragments(
             fragments.extend(collect_file_fragments(&content, &wf.display, syntax));
         }
     }
-    let fragments = deduplicate_fragments(fragments);
-    put_cached_fragments(key, fingerprint, fragments.clone());
-    Ok(fragments)
+    let fragments = Arc::new(deduplicate_fragments(fragments));
+    let index = Arc::new(build_search_index(fragments.as_slice()));
+    Ok(put_cached_search(key, fingerprint, fragments, index))
 }
 
 fn fingerprint_for_files(files: &[WalkedFile]) -> CacheFingerprint {
@@ -1303,20 +1646,39 @@ fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn format_search_results(
-    selected: &[(&Fragment, f64, HashSet<String>)],
-    budget: usize,
-) -> String {
+fn format_search_results(selected: &[SelectedFragment], budget: usize) -> String {
     let mut out = String::new();
-    for (rank, (fragment, score, _)) in selected.iter().enumerate() {
-        let header = format!(
-            "{}. {}:{}-{} [bm25={:.2}]\n",
-            rank + 1,
-            fragment.path,
-            fragment.start,
-            fragment.end,
-            score
-        );
+    for (rank, item) in selected.iter().enumerate() {
+        let fragment = item.fragment;
+        let header = match (item.dense, item.bm25) {
+            (Some(dense), Some(bm25)) => format!(
+                "{}. {}:{}-{} [bm25={:.2} rrf={:.2} dense={:.2}]\n",
+                rank + 1,
+                fragment.path,
+                fragment.start,
+                fragment.end,
+                bm25,
+                item.score,
+                dense
+            ),
+            (Some(dense), None) => format!(
+                "{}. {}:{}-{} [bm25=0.00 rrf={:.2} dense={:.2}]\n",
+                rank + 1,
+                fragment.path,
+                fragment.start,
+                fragment.end,
+                item.score,
+                dense
+            ),
+            _ => format!(
+                "{}. {}:{}-{} [bm25={:.2}]\n",
+                rank + 1,
+                fragment.path,
+                fragment.start,
+                fragment.end,
+                item.bm25.unwrap_or(item.score)
+            ),
+        };
         let separator = if out.is_empty() { 0 } else { 2 };
         if out.len() + separator + header.len() > budget {
             break;
@@ -1358,6 +1720,14 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    static SEARCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_search_tests() -> std::sync::MutexGuard<'static, ()> {
+        SEARCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
@@ -1432,6 +1802,7 @@ mod tests {
 
     #[test]
     fn code_search_finds_real_project_symbols() {
+        let _guard = lock_search_tests();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let out = code_search(src.to_str().unwrap(), "decode_html_entities").unwrap();
         assert!(out.starts_with("1. "), "{out}");
@@ -1444,6 +1815,7 @@ mod tests {
 
     #[test]
     fn code_search_respects_output_budget_and_block_format() {
+        let _guard = lock_search_tests();
         let dir = temp_dir("search_budget");
         let file = dir.join("many.rs");
         let mut content = String::new();
@@ -1468,6 +1840,7 @@ mod tests {
 
     #[test]
     fn code_search_ranks_definition_above_call_site() {
+        let _guard = lock_search_tests();
         let dir = temp_dir("search_def_boost");
         let defs = dir.join("defs.rs");
         fs::write(
@@ -1513,6 +1886,23 @@ mod tests {
     }
 
     #[test]
+    fn code_outline_folds_busy_subdirectories_at_depth_two() {
+        let dir = temp_dir("outline_busy");
+        fs::create_dir_all(dir.join("busy")).unwrap();
+        for i in 0..20 {
+            fs::write(
+                dir.join(format!("busy/f{}.rs", i)),
+                format!("pub fn busy_fn_{}() {{}}\n", i),
+            )
+            .unwrap();
+        }
+        let out = code_outline(dir.to_str().unwrap(), Some(2)).unwrap();
+        assert!(out.contains("busy/ (20 files, 20L)"), "{out}");
+        assert!(!out.contains("busy/f0.rs"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn code_outline_auto_uses_depth_two_for_large_trees() {
         let dir = temp_dir("outline_auto_depth");
         fs::create_dir_all(dir.join("pkg/deep")).unwrap();
@@ -1536,6 +1926,7 @@ mod tests {
 
     #[test]
     fn code_search_cache_hits_and_invalidates_on_file_change() {
+        let _guard = lock_search_tests();
         let dir = temp_dir("search_cache");
         let file = dir.join("cache_file.rs");
         fs::write(&file, "pub fn cache_alpha_target() -> u32 { 1 }\n").unwrap();
@@ -1543,10 +1934,16 @@ mod tests {
         let out1 = code_search(dir.to_str().unwrap(), "cache_alpha_target").unwrap();
         assert!(out1.contains("cache_alpha_target"), "{out1}");
         let key = fs::canonicalize(&dir).unwrap();
-        {
+        let index_ptr1 = {
             let cache = fragment_cache().lock().unwrap();
-            assert!(cache.iter().any(|entry| entry.key == key), "cache entry missing");
-        }
+            let entry = cache
+                .iter()
+                .find(|entry| entry.key == key)
+                .expect("cache entry missing");
+            assert_eq!(entry.index.len(), entry.fragments.len());
+            assert!(entry.index.len() > 0);
+            Arc::as_ptr(&entry.index)
+        };
 
         let hits_before = CACHE_HITS.load(Ordering::SeqCst);
         let out2 = code_search(dir.to_str().unwrap(), "cache_alpha_target").unwrap();
@@ -1555,6 +1952,15 @@ mod tests {
             CACHE_HITS.load(Ordering::SeqCst) > hits_before,
             "second code_search did not hit cache"
         );
+        let index_ptr2 = {
+            let cache = fragment_cache().lock().unwrap();
+            let entry = cache
+                .iter()
+                .find(|entry| entry.key == key)
+                .expect("cache entry missing");
+            Arc::as_ptr(&entry.index)
+        };
+        assert_eq!(index_ptr1, index_ptr2, "cached Bm25Index must be reused");
 
         fs::write(
             &file,
@@ -1576,4 +1982,141 @@ mod tests {
         let savings = 1.0 - ratio;
         assert!(savings >= 0.85, "savings={savings:.3}, ratio={ratio:.3}");
     }
+
+    #[test]
+    fn code_search_splits_identifiers_and_serves_exact_and_compound_names() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("identifiers");
+        let file = dir.join("identifiers.rs");
+        fs::write(
+            &file,
+            "pub struct LoopGuard { recent_window: usize }\npub struct PageCache { entries: usize }\npub fn decode_html_entities() {}\n",
+        )
+        .unwrap();
+
+        for (query, expected) in [
+            ("loop guard", "LoopGuard"),
+            ("page cache", "PageCache"),
+            ("PageCache", "PageCache"),
+            ("decode html entities", "decode_html_entities"),
+        ] {
+            let out = code_search(dir.to_str().unwrap(), query).unwrap();
+            assert!(
+                out.contains(expected),
+                "query {query:?} did not find {expected}: {out}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_caches_bm25_index_between_calls() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("bm25_cache");
+        let file = dir.join("cached.rs");
+        fs::write(
+            &file,
+            "pub fn persistent_helper() -> u32 {\n    7\n}\n",
+        )
+        .unwrap();
+        let path = dir.to_str().unwrap();
+        let out1 = code_search(path, "persistent helper").unwrap();
+        assert!(out1.contains("persistent_helper"), "{out1}");
+        let key = fs::canonicalize(&dir).unwrap();
+        let (ptr1, len1) = {
+            let cache = fragment_cache().lock().unwrap();
+            let entry = cache
+                .iter()
+                .find(|entry| entry.key == key)
+                .expect("cache entry missing");
+            assert_eq!(entry.index.len(), entry.fragments.len());
+            assert!(entry.index.len() >= 1);
+            (Arc::as_ptr(&entry.index), entry.index.len())
+        };
+
+        let hits_before = CACHE_HITS.load(Ordering::SeqCst);
+        let out2 = code_search(path, "persistent_helper").unwrap();
+        assert!(out2.contains("persistent_helper"), "{out2}");
+        assert!(
+            CACHE_HITS.load(Ordering::SeqCst) > hits_before,
+            "second code_search did not hit FragmentCacheEntry"
+        );
+        let (ptr2, len2) = {
+            let cache = fragment_cache().lock().unwrap();
+            let entry = cache
+                .iter()
+                .find(|entry| entry.key == key)
+                .expect("cache entry missing");
+            (Arc::as_ptr(&entry.index), entry.index.len())
+        };
+        assert_eq!(ptr1, ptr2, "Bm25Index must stay cached inside FragmentCacheEntry");
+        assert_eq!(len1, len2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "bge-m3")]
+    #[test]
+    fn code_search_russian_semantic_query_uses_hybrid_dense() {
+        let _guard = lock_search_tests();
+        let weights_available = crate::rag::bge_m3::BgeM3Embedder::shared_default()
+            .map(|embedder| embedder.weights_available())
+            .unwrap_or(false);
+        if !weights_available {
+            let required = std::env::var("ZTMCP_BGE_M3_REQUIRE")
+                .ok()
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if required {
+                panic!("ZTMCP_BGE_M3_REQUIRE is set but bge-m3 weights are unavailable");
+            }
+            eprintln!(
+                "skip code_search_russian_semantic_query_uses_hybrid_dense: bge-m3 weights missing"
+            );
+            return;
+        }
+        let dir = temp_dir("ru_semantic");
+        fs::write(
+            dir.join("storage.rs"),
+            "// Persist a durable recovery checkpoint of the full model state before a crash,\n// so the session can be restored after an unexpected shutdown.\npub fn save_recovery_checkpoint(session_id: u64) -> bool {\n    let snapshot = collect_model_state(session_id);\n    write_durable_snapshot(snapshot)\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("billing.rs"),
+            "// Calculate monthly loan interest, bank commission and tax on credit payments.\npub fn calculate_loan_interest(principal: f64, rate: f64) -> f64 {\n    let monthly = principal * rate / 12.0;\n    monthly + monthly * 0.02\n}\n",
+        )
+        .unwrap();
+
+        let out = code_search(
+            dir.to_str().unwrap(),
+            "как сохранить снимок состояния модели перед аварийным завершением",
+        )
+        .unwrap();
+        let first_line = out.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("storage.rs"),
+            "hybrid dense rerank must put storage.rs first: {out}"
+        );
+        assert!(out.contains("dense="), "hybrid header expected: {out}");
+        assert!(out.len() <= MAX_OUTPUT_BYTES, "{} bytes: {out}", out.len());
+
+        let key = fs::canonicalize(&dir).unwrap();
+        let embeddings = {
+            let cache = fragment_cache().lock().unwrap();
+            let entry = cache
+                .iter()
+                .find(|entry| entry.key == key)
+                .expect("cache entry missing");
+            Arc::clone(&entry.embeddings)
+        };
+        let cached_embeddings = embeddings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert!(
+            cached_embeddings >= 1,
+            "fragment embeddings must be stored in FragmentCacheEntry"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

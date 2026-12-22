@@ -132,6 +132,27 @@ LRU cache of the 8 most recent URLs with a 300-second TTL. A follow-up
 `web_fetch` for the same URL with refined keywords reuses the parsed page and
 already computed embeddings without re-downloading or re-embedding them.
 
+### Source code search (`[FS]`)
+
+- `code_outline { path, depth }` is the recommended first step to inspect a
+  repository or directory structure (instead of `find`/`ls` in `run_cmd`): it
+  returns a compact symbol/line skeleton with function bodies omitted, folding
+  deep or busy folders (>16 entries) for large trees even when `depth` is explicit.
+- `code_search { path, query }` builds one cached `Bm25Index` per path inside
+  `FragmentCacheEntry` (LRU of 4 paths, validated by file count/bytes/mtime) and
+  indexes both raw fragment text and split identifier subwords (`LoopGuard` →
+  `loop guard`, `PageCache` → `page cache`, `snake_case` → words), so exact and
+  compound names match on the first try.
+- With `--features bge-m3` and available weights, `code_search` also runs an
+  adaptive hybrid pass: BM25 top hits (a compact 8-fragment rerank slice,
+  or the first 32 fragments when lexical matches are empty; always bounded by
+  `dense_candidate_cap` and truncated to 2 KB per fragment) are embedded with
+  the shared lazy `BAAI/bge-m3`, embeddings are cached in the same
+  `FragmentCacheEntry`, and BM25 + dense cosine rankings are fused via
+  `rrf_fuse` while keeping the definition boost. Russian/English semantic
+  descriptions work alongside exact identifiers. Without `bge-m3` (or weights)
+  the path remains pure-Rust BM25 with no external dependencies.
+
 | Variable | Effect |
 | :--- | :--- |
 | `ZTMCP_ADAPTIVE=0` | fixed legacy `top=5`, no byte cap (honest A/B) |
@@ -174,8 +195,8 @@ Runs all 4 test profiles, verifies the release build, and exercises `ztmcp --mcp
 - **Dual-Mode Single Binary:**
   - **Autonomous CLI Agent (`ztmcp "task"`):** Connects directly to Ollama or any OpenAI-compatible endpoint (`TMCP_API_URL`, `TMCP_MODEL`, `TMCP_API_KEY`).
   - **Universal MCP Bridge (`ztmcp --mcp-server`):** Exposes a single lightweight `tmcp_exec` tool over standard MCP `stdio` transport for Cursor, Claude Desktop, and VS Code.
-- **4-Layer `LoopGuard`:** Blocks exact duplicate calls, `A -> B -> A -> B` oscillations, and trips a circuit breaker after 3 consecutive errors.
-- **`>3.6 KB` Context Overflow Guard:** Automatically spills large command outputs into `.tmcp_tmp/` and returns a concise head/tail preview so the agent never blows its context window.
+- **4-Layer `LoopGuard`:** Blocks exact duplicate calls, `A -> B -> A -> B` oscillations, and trips a one-turn circuit breaker after 3 consecutive errors so a malformed-argument streak cannot latch the session.
+- **`>3.6 KB` Context Overflow Guard:** Automatically spills large command outputs into `.tmcp_tmp/` and returns a concise head/tail preview with an absolute path so the agent never blows its context window; `read_file` itself returns bounded slices with a `start_line` continuation hint, and unquoted compact arguments are accepted as well as quoted ones.
 - **Lazy Domain Categories (`load_cat`):** `db`, `web`, `git`, `sys`, `net`, `fs`, `mcp` (external stdio servers via `mcp:<server>`).
 - **Universal MCP Multiplexer:** Lazy stdio child processes, JSON-schema compression into one-line signatures, and optional BM25 RAM filtering for responses over 1500 B.
 - **Async Background Workers (`tokio`):** Non-blocking execution via `spawn_task` and `task_status`.

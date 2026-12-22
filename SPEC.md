@@ -26,6 +26,8 @@ Instead of dumping all tool schemas upfront, the system prompt contains a clear,
 - `load_cat { cat: String }` — dynamically injects compact signatures for a specific domain (`db`, `web`, `git`, `sys`, `net`, `fs`, `mcp`, or `mcp:<server>` for an external stdio MCP server configured in `ZTMCP_MCP_CONFIG` / `.tmcp_tmp/mcp_servers.json`).
 - `load_skill { name: String }` — loads high-level multi-step playbooks/workflows on demand.
 
+For repository inspection the Core BIOS tells the model to start with `code_outline` (instead of `find`/`ls` in `run_cmd`; busy directories are folded even at explicit depth) and to use `code_search` before `grep`, which caches a compact `Bm25Index` per path inside `FragmentCacheEntry`, indexes both raw code and split identifier words (`camelCase`/`snake_case`), and under `bge-m3` with weights reranks up to `dense_candidate_cap` (8 top BM25 hits, or the first 32 fragments when BM25 is empty, 2 KB max per fragment) with `BAAI/bge-m3` + `rrf_fuse` (cached fragment embeddings, definition boost preserved) for Russian/English semantic queries.
+
 ### 2.2. Wire Format (Tag-Based Stream Framing)
 The model emits concise XML-like control blocks instead of JSON objects:
 - **Tool Invocation (Model -> Daemon):**
@@ -44,8 +46,8 @@ The model emits concise XML-like control blocks instead of JSON objects:
   1. Exact duplicate call detection (`hash(cmd + args)`).
   2. Semantic/prefix repetition blocking.
   3. Sliding-window oscillation detection (`A -> B -> A -> B`).
-  4. Hard circuit breaker on consecutive identical tool failures.
-- **Context Overflow Protection (`> 3.6 KB` Guard):** Any tool output exceeding 3600 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + file path so the model can inspect slices via `read_file` without blowing up the context window.
+  4. Hard circuit breaker on consecutive tool failures (blocks one turn, then resets so the session can recover).
+- **Context Overflow Protection (`> 3.6 KB` Guard):** Any tool output exceeding 3600 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + absolute path so the model can inspect slices via `read_file` without blowing up the context window. `read_file` caps its own response (~3 KB) and appends a `continue with start_line:` hint instead of recursively spilling; the argument parser accepts quoted and unquoted scalar fields.
 - **Async Background Task Queue (`tokio`):** Long-running commands (`cargo build`, test suites, crawlers) run asynchronously via `spawn_task` and are polled via `task_status` without blocking the agent loop.
 - **Safe Data Operations:** Dedicated primitives like `pg_dump` stream database exports directly to disk rather than dumping megabytes of SQL into LLM context.
 
