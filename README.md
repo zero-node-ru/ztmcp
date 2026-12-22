@@ -84,7 +84,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 - The bridge emits `RollbackAndPrefill` with a restored `Gated DeltaNet` state snapshot and real fact token IDs.
 - Verified live on **Strata Engine**: exact `RESUME=51` rollback across 36 Gated DeltaNet layers and the `q4_0` KV cache.
 
-The bridge is intentionally capability-based: engines with checkpoint/restore get native rollback; engines with only prefix caching can use prefix replay; plain OpenAI-compatible endpoints fall back to full prefill or the non-zero-text path.
+The bridge is intentionally capability-based: engines with checkpoint/restore get native rollback; engines with only prefix caching can use prefix replay; plain OpenAI-compatible endpoints fall back to full prefill or the non-zero-text path. The reference Python `ctypes` adapter for Strata Engine lives in [`adapters/strata/`](adapters/strata/).
 
 ---
 
@@ -330,6 +330,7 @@ Key modules:
 | [`src/mcp_mux/`](src/mcp_mux/) | Lazy external MCP server multiplexer |
 | [`src/zero_text/`](src/zero_text/) | Ring buffer, harness, token validation, C ABI |
 | [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h) | Public C ABI |
+| [`adapters/strata/`](adapters/strata/) | Reference Python `ctypes` bridge to Strata Engine (`GEN`/`RESUME`, checkpoint rollback) |
 
 ---
 
@@ -349,6 +350,7 @@ Key modules:
 - [`PLAN.md`](PLAN.md) — modular crate layout and phased execution plan.
 - [`TASKS.md`](TASKS.md) — milestone checklist and open items.
 - [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h) — C ABI for sampler/engine integration.
+- [`adapters/strata/`](adapters/strata/) — reference Python `ctypes` bridge and live Strata Engine test harness.
 - [`scripts/bench_sim.sh`](scripts/bench_sim.sh) — local test/build/MCP smoke suite.
 
 ## Contributing
