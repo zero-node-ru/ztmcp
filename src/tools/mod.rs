@@ -27,6 +27,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
                 return Err("Target block not found in file.".to_string());
             }
             fs::write(&path, content.replacen(&target, &replacement, 1)).map_err(|e| e.to_string())?;
+            crate::fs_rag::invalidate_fragment_cache();
             format!("Updated {}", path)
         }
         "run_cmd" => {
@@ -48,7 +49,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             "git" => "Git: run_cmd { cmd: \"git status -s\" }".to_string(),
             "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
             "net" => "NET: web_fetch { url: String, query: String }".to_string(),
-            "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
+            "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String, mode: \"hybrid\"|\"literal\", scope: \"all\"|\"defs\"|\"refs\", refresh: Bool }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
             "mcp" => {
                 let list = crate::mcp_mux::list_mcp_servers()?;
                 format!(
@@ -69,7 +70,16 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         "code_search" => {
             let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
             let query = extract_field(args_str, "query").ok_or("Missing field: query")?;
-            crate::fs_rag::code_search(&path, &query)?
+            let mode = extract_field(args_str, "mode");
+            let scope = extract_field(args_str, "scope");
+            let refresh = extract_bool_field(args_str, "refresh");
+            crate::fs_rag::code_search_with_fields(
+                &path,
+                &query,
+                mode.as_deref(),
+                scope.as_deref(),
+                refresh,
+            )?
         }
         "mcp_call" => {
             let server = extract_string_field(args_str, "server").ok_or("Missing field: server")?;
@@ -166,6 +176,17 @@ fn extract_field(args: &str, key: &str) -> Option<String> {
 fn extract_usize(args: &str, key: &str) -> Option<usize> {
     let rest = args[args.find(&format!("{}:", key))? + key.len() + 1..].trim_start();
     rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
+fn extract_bool_field(args: &str, key: &str) -> bool {
+    extract_field(args, key)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn extract_string_field(args: &str, key: &str) -> Option<String> {

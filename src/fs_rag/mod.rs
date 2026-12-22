@@ -18,9 +18,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".tmcp_tmp"];
+const IGNORED_FILES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+];
 const TOP_K: usize = 6;
 const MAX_OUTPUT_BYTES: usize = 2800;
 const DEFINITION_BOOST: f64 = 1.35;
+const DEFS_DEFINITION_BOOST: f64 = 1.8;
+const REFS_DEFINITION_PENALTY: f64 = 0.6;
 const WINDOW_LINES: usize = 35;
 /// Fold a busy directory instead of printing hundreds of file lines even when
 /// an explicit depth would otherwise expand it.
@@ -43,6 +51,78 @@ enum Syntax {
     Rust,
     Python,
     Brace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Hybrid,
+    Literal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchScope {
+    All,
+    Defs,
+    Refs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeSearchOptions {
+    pub mode: SearchMode,
+    pub scope: SearchScope,
+    pub refresh: bool,
+}
+
+impl Default for CodeSearchOptions {
+    fn default() -> Self {
+        Self {
+            mode: SearchMode::Hybrid,
+            scope: SearchScope::All,
+            refresh: false,
+        }
+    }
+}
+
+impl SearchMode {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).filter(|v| !v.is_empty()) {
+            None => Ok(SearchMode::Hybrid),
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "hybrid" => Ok(SearchMode::Hybrid),
+                "literal" => Ok(SearchMode::Literal),
+                _ => Err(format!(
+                    "Unknown code_search mode '{}' (expected hybrid or literal)",
+                    raw
+                )),
+            },
+        }
+    }
+}
+
+impl SearchScope {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).filter(|v| !v.is_empty()) {
+            None => Ok(SearchScope::All),
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "all" => Ok(SearchScope::All),
+                "defs" => Ok(SearchScope::Defs),
+                "refs" => Ok(SearchScope::Refs),
+                _ => Err(format!(
+                    "Unknown code_search scope '{}' (expected all, defs, or refs)",
+                    raw
+                )),
+            },
+        }
+    }
+}
+
+fn definition_multiplier(scope: SearchScope, is_definition: bool) -> f64 {
+    match (scope, is_definition) {
+        (SearchScope::All, true) => DEFINITION_BOOST,
+        (SearchScope::Defs, true) => DEFS_DEFINITION_BOOST,
+        (SearchScope::Refs, true) => REFS_DEFINITION_PENALTY,
+        (_, false) => 1.0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +286,16 @@ fn put_cached_search(
     );
     cache.truncate(FRAGMENT_CACHE_CAPACITY);
     corpus
+}
+
+/// Drop every cached fragment corpus, BM25 index and embedding map. Called
+/// after `edit_file` so the next `code_search` rereads the changed file even
+/// when the modification timestamp/size fingerprint is unchanged.
+pub fn invalidate_fragment_cache() {
+    fragment_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
 /// Split camelCase / snake_case / mixed alpha-digit identifiers into lowercase
@@ -419,6 +509,9 @@ fn collect_outline_entries(
                 collect_outline_entries(root, &entry.path(), base, child_depth, max_depth, out)?;
             }
         } else if file_type.is_file() {
+            if IGNORED_FILES.contains(&name_str.as_ref()) {
+                continue;
+            }
             let file_depth = dir_depth + 1;
             if file_depth <= max_depth {
                 let rel = entry
@@ -522,6 +615,7 @@ fn run_hybrid_search(
     corpus: &SearchCorpus,
     query: &str,
     bm25_ranked: &[(usize, f64)],
+    scope: SearchScope,
 ) -> Option<FusedSearch> {
     let embedder = crate::rag::bge_m3::BgeM3Embedder::shared_default()?;
     if !embedder.weights_available() {
@@ -594,17 +688,12 @@ fn run_hybrid_search(
     let mut ranked: Vec<(usize, f64)> = fused
         .into_iter()
         .map(|(id, score)| {
-            let boosted = if corpus
+            let is_def = corpus
                 .fragments
                 .get(id)
                 .map(|fragment| is_symbol_definition(&fragment.text))
-                .unwrap_or(false)
-            {
-                score * DEFINITION_BOOST
-            } else {
-                score
-            };
-            (id, boosted)
+                .unwrap_or(false);
+            (id, score * definition_multiplier(scope, is_def))
         })
         .collect();
     ranked.sort_by(|a, b| {
@@ -679,6 +768,32 @@ fn select_ranked<'a>(
 /// (identifier splitting + cached index) and, under `bge-m3` with weights,
 /// adaptive BGE-M3 + RRF hybrid reranking.
 pub fn code_search(path: &str, query: &str) -> Result<String, String> {
+    code_search_with_options(path, query, &CodeSearchOptions::default())
+}
+
+/// Extended `code_search` entry point used by the tool dispatcher:
+/// `mode` is `"hybrid"` (default) or `"literal"`, `scope` is `"all"` /
+/// `"defs"` / `"refs"`, and `refresh` bypasses the in-RAM fragment cache.
+pub fn code_search_with_fields(
+    path: &str,
+    query: &str,
+    mode: Option<&str>,
+    scope: Option<&str>,
+    refresh: bool,
+) -> Result<String, String> {
+    let options = CodeSearchOptions {
+        mode: SearchMode::parse(mode)?,
+        scope: SearchScope::parse(scope)?,
+        refresh,
+    };
+    code_search_with_options(path, query, &options)
+}
+
+pub fn code_search_with_options(
+    path: &str,
+    query: &str,
+    options: &CodeSearchOptions,
+) -> Result<String, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("Missing field: query".to_string());
@@ -686,7 +801,12 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     let raw = if path.trim().is_empty() { "." } else { path.trim() };
     let target = Path::new(raw);
     let meta = fs::symlink_metadata(target).map_err(|e| format!("{}: {}", raw, e))?;
-    let corpus = load_search_corpus(raw, target, &meta)?;
+    let corpus = load_search_corpus(raw, target, &meta, options.refresh)?;
+
+    if options.mode == SearchMode::Literal {
+        return Ok(literal_search(&corpus, query, MAX_OUTPUT_BYTES));
+    }
+
     if corpus.fragments.is_empty() {
         return Ok("No code matches found.".to_string());
     }
@@ -695,9 +815,8 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     let mut bm25_ranked = corpus.index.search(&expanded_query);
     for (idx, score) in bm25_ranked.iter_mut() {
         if let Some(fragment) = corpus.fragments.get(*idx) {
-            if is_symbol_definition(&fragment.text) {
-                *score *= DEFINITION_BOOST;
-            }
+            let is_def = is_symbol_definition(&fragment.text);
+            *score *= definition_multiplier(options.scope, is_def);
         }
     }
     bm25_ranked.sort_by(|a, b| {
@@ -708,7 +827,7 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
 
     #[cfg(feature = "bge-m3")]
     {
-        if let Some(fused) = run_hybrid_search(&corpus, query, &bm25_ranked) {
+        if let Some(fused) = run_hybrid_search(&corpus, query, &bm25_ranked, options.scope) {
             let selected = select_ranked(
                 corpus.fragments.as_slice(),
                 &fused.ranked,
@@ -734,10 +853,97 @@ pub fn code_search(path: &str, query: &str) -> Result<String, String> {
     Ok(format_search_results(&selected, MAX_OUTPUT_BYTES))
 }
 
+/// Literal substring lookup over the cached in-RAM fragments: exact case
+/// first, then case-insensitive fallback, with absolute line numbers.
+fn literal_search(corpus: &SearchCorpus, query: &str, budget: usize) -> String {
+    let mut hits = collect_literal_hits(corpus.fragments.as_slice(), query, true);
+    if hits.is_empty() {
+        hits = collect_literal_hits(corpus.fragments.as_slice(), query, false);
+    }
+    if hits.is_empty() {
+        return format!(
+            "No literal match for \"{}\"; try mode: \"hybrid\" or a shorter substring.",
+            query
+        );
+    }
+    format_literal_results(&hits, budget)
+}
+
+fn collect_literal_hits<'a>(
+    fragments: &'a [Fragment],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<(&'a Fragment, Vec<(usize, String)>)> {
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    let mut hits = Vec::new();
+    for fragment in fragments {
+        let mut matched_lines = Vec::new();
+        for (offset, line) in fragment.text.lines().enumerate() {
+            let haystack = if case_sensitive {
+                line.to_string()
+            } else {
+                line.to_lowercase()
+            };
+            if haystack.contains(&needle) {
+                matched_lines.push((fragment.start + offset, line.to_string()));
+            }
+        }
+        if !matched_lines.is_empty() {
+            hits.push((fragment, matched_lines));
+            if hits.len() >= TOP_K {
+                break;
+            }
+        }
+    }
+    hits
+}
+
+fn format_literal_results(hits: &[(&Fragment, Vec<(usize, String)>)], budget: usize) -> String {
+    let mut out = String::new();
+    'outer: for (rank, (fragment, lines)) in hits.iter().take(TOP_K).enumerate() {
+        let header = format!(
+            "{}. {}:{}-{} [literal]\n",
+            rank + 1,
+            fragment.path,
+            fragment.start,
+            fragment.end
+        );
+        let separator = if out.is_empty() { 0 } else { 2 };
+        if out.len() + separator + header.len() > budget {
+            break;
+        }
+        if separator > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&header);
+        for (lineno, line) in lines {
+            let rendered = format!("L{}: {}\n", lineno, line);
+            if out.len() + rendered.len() > budget {
+                let remaining = budget.saturating_sub(out.len());
+                if remaining > 1 {
+                    let cut = floor_char_boundary(&rendered, remaining - 1);
+                    if cut > 0 {
+                        out.push_str(&rendered[..cut]);
+                        out.push('\n');
+                    }
+                }
+                break 'outer;
+            }
+            out.push_str(&rendered);
+        }
+    }
+    out
+}
+
 fn load_search_corpus(
     raw: &str,
     target: &Path,
     meta: &fs::Metadata,
+    refresh: bool,
 ) -> Result<SearchCorpus, String> {
     let mut dir_files: Option<Vec<WalkedFile>> = None;
     let fingerprint = if meta.is_file() {
@@ -759,8 +965,10 @@ fn load_search_corpus(
     };
 
     let key = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    if let Some(cached) = get_cached_search(&key, &fingerprint) {
-        return Ok(cached);
+    if !refresh {
+        if let Some(cached) = get_cached_search(&key, &fingerprint) {
+            return Ok(cached);
+        }
     }
 
     let mut fragments = Vec::new();
@@ -872,6 +1080,9 @@ fn collect_files(
             }
             collect_files(root, &entry.path(), base, out)?;
         } else if file_type.is_file() {
+            if IGNORED_FILES.contains(&name_str.as_ref()) {
+                continue;
+            }
             let rel = entry
                 .path()
                 .strip_prefix(root)
@@ -2116,6 +2327,221 @@ mod tests {
             cached_embeddings >= 1,
             "fragment embeddings must be stored in FragmentCacheEntry"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_literal_mode_handles_toml_md_lock_files_and_empty_hint() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("literal");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"ztmcp\"\ncheckpoint_mode = \"durable_recovery_42\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("notes.md"),
+            "# Recovery notes\nThe Recovery checkpoint checklist is durable.\n",
+        )
+        .unwrap();
+        fs::write(dir.join("Dockerfile"), "FROM rust:1.80 AS builder\n").unwrap();
+        fs::write(
+            dir.join("Cargo.lock"),
+            "pub fn lock_only_token_abc() {}\n",
+        )
+        .unwrap();
+
+        let toml_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "durable_recovery_42",
+            Some("literal"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(toml_out.contains("Cargo.toml:"), "{toml_out}");
+        assert!(toml_out.contains("[literal]"), "{toml_out}");
+        assert!(toml_out.contains("L3:"), "{toml_out}");
+        assert!(toml_out.contains("durable_recovery_42"), "{toml_out}");
+        assert!(toml_out.len() <= MAX_OUTPUT_BYTES, "{} bytes", toml_out.len());
+
+        let md_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "recovery CHECKPOINT",
+            Some("literal"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(md_out.contains("notes.md:"), "{md_out}");
+        assert!(md_out.contains("L2:"), "{md_out}");
+        assert!(md_out.contains("Recovery checkpoint"), "{md_out}");
+
+        let docker_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "FROM rust:1.80",
+            Some("literal"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(docker_out.contains("Dockerfile:"), "{docker_out}");
+
+        let lock_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "lock_only_token_abc",
+            Some("literal"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            lock_out,
+            "No literal match for \"lock_only_token_abc\"; try mode: \"hybrid\" or a shorter substring."
+        );
+
+        let hint = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "definitely_not_present_xyz",
+            Some("literal"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            hint,
+            "No literal match for \"definitely_not_present_xyz\"; try mode: \"hybrid\" or a shorter substring."
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_scope_boosts_defs_and_prefers_call_sites_for_refs() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("scope");
+        fs::write(
+            dir.join("defs.rs"),
+            "pub fn scoped_symbol() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let mut caller = String::from("pub fn caller() -> u32 {\n");
+        for _ in 0..39 {
+            caller.push_str("    filler();\n");
+        }
+        caller.push_str("    scoped_symbol();\n");
+        caller.push_str("    scoped_symbol();\n");
+        caller.push_str("    filler();\n");
+        caller.push_str("    filler();\n");
+        caller.push_str("    0\n}\n");
+        fs::write(dir.join("calls.rs"), caller).unwrap();
+
+        let defs_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "scoped_symbol",
+            None,
+            Some("defs"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            defs_out.lines().next().unwrap_or("").contains("defs.rs:1-3"),
+            "{defs_out}"
+        );
+
+        let refs_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "scoped_symbol",
+            None,
+            Some("refs"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            refs_out.lines().next().unwrap_or("").contains("calls.rs:"),
+            "refs scope must rank call sites above declarations: {refs_out}"
+        );
+        assert!(
+            refs_out.find("calls.rs:").unwrap() < refs_out.find("defs.rs:1-3").unwrap_or(usize::MAX),
+            "{refs_out}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_refresh_bypasses_fragment_cache() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("refresh");
+        fs::write(
+            dir.join("refreshed.rs"),
+            "pub fn refresh_target() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let path = dir.to_str().unwrap();
+        let out = code_search(path, "refresh_target").unwrap();
+        assert!(out.contains("refresh_target"), "{out}");
+        let key = fs::canonicalize(&dir).unwrap();
+        let ptr_before = {
+            let cache = fragment_cache().lock().unwrap();
+            let entry = cache.iter().find(|entry| entry.key == key).unwrap();
+            Arc::as_ptr(&entry.index)
+        };
+        fs::write(
+            dir.join("refreshed.rs"),
+            "pub fn refresh_target() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let refreshed = code_search_with_fields(path, "refresh_target", None, None, true).unwrap();
+        assert!(refreshed.contains("refresh_target"), "{refreshed}");
+        let ptr_after = {
+            let cache = fragment_cache().lock().unwrap();
+            let entry = cache.iter().find(|entry| entry.key == key).unwrap();
+            Arc::as_ptr(&entry.index)
+        };
+        assert_ne!(
+            ptr_before, ptr_after,
+            "refresh: true must rebuild the corpus instead of reusing FragmentCache"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_invalidates_fragment_cache() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("edit_invalidates");
+        let file = dir.join("editable.rs");
+        fs::write(
+            &file,
+            "pub fn before_edit_symbol() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let path = dir.to_str().unwrap();
+        let before = code_search(path, "before_edit_symbol").unwrap();
+        assert!(before.contains("before_edit_symbol"), "{before}");
+        let key = fs::canonicalize(&dir).unwrap();
+        assert!(fragment_cache()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.key == key));
+
+        let workers = crate::worker::TaskManager::default();
+        let edit_cmd = format!(
+            "edit_file {{ path: \"{}\", target: \"before_edit_symbol\", replacement: \"after_edit_symbol\" }}",
+            file.display()
+        );
+        let edited = crate::tools::execute_command(&edit_cmd, &workers).unwrap();
+        assert!(edited.contains("Updated"), "{edited}");
+        assert!(
+            !fragment_cache()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.key == key),
+            "edit_file must invalidate the FragmentCache"
+        );
+        let after = code_search(path, "after_edit_symbol").unwrap();
+        assert!(after.contains("after_edit_symbol"), "{after}");
+        assert!(!after.contains("before_edit_symbol"), "{after}");
         let _ = fs::remove_dir_all(&dir);
     }
 
