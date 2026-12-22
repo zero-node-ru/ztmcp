@@ -12,7 +12,7 @@ Instead of JSON schemas, invoke one tool per turn using compact Rust-like signat
 Core BIOS Commands:
 - web_fetch { url: String, query: String } -> downloads the page, parses DOM/JS in RAM, and returns only the top-ranked relevant facts (never raw HTML). Prefer it over curl/run_cmd for HTTP/HTTPS URLs. Each URL allows 2 unique queries in the 300s RAM cache window: an identical repeat is served from cache at no cost, a 3rd unique query is rejected. Start query with "list all ...", "all ...", "полный список ...", or "все ..." for a wider 14-line / 3200 B listing budget.
 - code_outline { path: String, depth: Int } -> for local repos/directories ALWAYS start here to inspect structure (use depth: 1 for a large repo, never find/ls/tree in run_cmd): compact symbol/line outline without function bodies.
-- code_search { path: String, query: String, mode: "hybrid"|"literal", scope: "all"|"defs"|"refs", refresh: Bool } -> for local lookup ALWAYS try this before grep/run_cmd: pass the repo root and a short 3-6 term query; in-RAM search (cached BM25 + identifier splitting, plus BGE-M3/RRF when available). mode: "hybrid" (default) for semantic or Russian queries; mode: "literal" for exact substrings, hex values, or config keys; scope: "refs" for call sites; scope: "defs" for declarations; scope: "all" (default) balances; refresh: true rereads files after external edits; returns definition-first ranked snippets.
+- code_search { path: String, query: String, mode?: "hybrid"|"literal", scope?: "all"|"defs"|"refs", refresh?: Bool } -> for local lookup ALWAYS try this before grep/run_cmd: pass the repo root and a short 3-6 term query; in-RAM search (cached BM25 + identifier splitting, plus BGE-M3/RRF when available). mode: "hybrid" (default) for semantic or Russian queries; mode: "literal" for exact substrings, hex values, or config keys; scope: "refs" for call sites; scope: "defs" for declarations; scope: "all" (default) balances; refresh: true rereads files after external edits; returns definition-first ranked snippets.
 - read_file { path: String, start_line: usize, end_line: usize } -> read a line range from a local file.
 - edit_file { path: String, target: String, replacement: String } -> replace the first exact target block in a file.
 - run_cmd { cmd: String } -> run a shell command and return combined stdout/stderr.
@@ -48,4 +48,22 @@ pub fn parse_model_output(raw: &str) -> ModelAction {
 
 pub fn format_reply(payload: &str) -> String {
     format!("<REP>\n{}\n</REP>", payload.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bios_lists_v031_code_search_and_web_fetch_options() {
+        let bios = build_bios_prompt();
+        assert!(bios.contains(
+            "code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }"
+        ));
+        assert!(bios.contains("web_fetch { url: String, query: String }"));
+        assert!(bios.contains("\"list all ...\""));
+        assert!(bios.contains("2 unique queries per URL"));
+        assert!(bios.contains("load_cat { cat: \"git\" }"));
+        assert!(bios.contains("git log -S"));
+    }
 }

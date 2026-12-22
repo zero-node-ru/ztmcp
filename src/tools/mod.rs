@@ -49,7 +49,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             "git" => "Git: run_cmd { cmd: \"git status -s\" }".to_string(),
             "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
             "net" => "NET: web_fetch { url: String, query: String }".to_string(),
-            "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String, mode: \"hybrid\"|\"literal\", scope: \"all\"|\"defs\"|\"refs\", refresh: Bool }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
+            "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
             "mcp" => {
                 let list = crate::mcp_mux::list_mcp_servers()?;
                 format!(
