@@ -28,7 +28,9 @@ const TOP_K: usize = 6;
 const MAX_OUTPUT_BYTES: usize = 2800;
 const DEFINITION_BOOST: f64 = 1.35;
 const DEFS_DEFINITION_BOOST: f64 = 1.8;
-const REFS_DEFINITION_PENALTY: f64 = 0.6;
+const REFS_DEFINITION_PENALTY: f64 = 0.5;
+const REFS_TEST_PENALTY: f64 = 0.25;
+const REFS_CALL_BOOST: f64 = 1.4;
 const WINDOW_LINES: usize = 35;
 /// Fold a busy directory instead of printing hundreds of file lines even when
 /// an explicit depth would otherwise expand it.
@@ -120,8 +122,28 @@ fn definition_multiplier(scope: SearchScope, is_definition: bool) -> f64 {
     match (scope, is_definition) {
         (SearchScope::All, true) => DEFINITION_BOOST,
         (SearchScope::Defs, true) => DEFS_DEFINITION_BOOST,
-        (SearchScope::Refs, true) => REFS_DEFINITION_PENALTY,
-        (_, false) => 1.0,
+        (_, _) => 1.0,
+    }
+}
+
+/// Ranking multiplier for a fragment given its scope, whether it lives in a
+/// test block/file, and whether it declares a symbol.
+///
+/// `scope: "refs"` is designed to surface real production call sites: test
+/// fragments are heavily down-weighted, declarations are penalized, and
+/// non-test call sites receive a boost.
+fn fragment_scope_multiplier(scope: SearchScope, in_test: bool, is_definition: bool) -> f64 {
+    match scope {
+        SearchScope::Refs => {
+            if in_test {
+                REFS_TEST_PENALTY
+            } else if is_definition {
+                REFS_DEFINITION_PENALTY
+            } else {
+                REFS_CALL_BOOST
+            }
+        }
+        _ => definition_multiplier(scope, is_definition),
     }
 }
 
@@ -201,6 +223,7 @@ struct Fragment {
     start: usize,
     end: usize,
     text: String,
+    in_test: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -688,12 +711,12 @@ fn run_hybrid_search(
     let mut ranked: Vec<(usize, f64)> = fused
         .into_iter()
         .map(|(id, score)| {
-            let is_def = corpus
+            let (in_test, is_def) = corpus
                 .fragments
                 .get(id)
-                .map(|fragment| is_symbol_definition(&fragment.text))
-                .unwrap_or(false);
-            (id, score * definition_multiplier(scope, is_def))
+                .map(|fragment| (fragment.in_test, is_symbol_definition(&fragment.text)))
+                .unwrap_or((false, false));
+            (id, score * fragment_scope_multiplier(scope, in_test, is_def))
         })
         .collect();
     ranked.sort_by(|a, b| {
@@ -804,7 +827,12 @@ pub fn code_search_with_options(
     let corpus = load_search_corpus(raw, target, &meta, options.refresh)?;
 
     if options.mode == SearchMode::Literal {
-        return Ok(literal_search(&corpus, query, MAX_OUTPUT_BYTES));
+        return Ok(literal_search(
+            &corpus,
+            query,
+            options.scope,
+            MAX_OUTPUT_BYTES,
+        ));
     }
 
     if corpus.fragments.is_empty() {
@@ -816,7 +844,7 @@ pub fn code_search_with_options(
     for (idx, score) in bm25_ranked.iter_mut() {
         if let Some(fragment) = corpus.fragments.get(*idx) {
             let is_def = is_symbol_definition(&fragment.text);
-            *score *= definition_multiplier(options.scope, is_def);
+            *score *= fragment_scope_multiplier(options.scope, fragment.in_test, is_def);
         }
     }
     bm25_ranked.sort_by(|a, b| {
@@ -855,7 +883,17 @@ pub fn code_search_with_options(
 
 /// Literal substring lookup over the cached in-RAM fragments: exact case
 /// first, then case-insensitive fallback, with absolute line numbers.
-fn literal_search(corpus: &SearchCorpus, query: &str, budget: usize) -> String {
+///
+/// All matching fragments are collected before ranking (never truncated in
+/// traversal order). Declaration lines rank first by default; with
+/// `scope: "refs"` production call sites rank first and test/declaration
+/// fragments come after.
+fn literal_search(
+    corpus: &SearchCorpus,
+    query: &str,
+    scope: SearchScope,
+    budget: usize,
+) -> String {
     let mut hits = collect_literal_hits(corpus.fragments.as_slice(), query, true);
     if hits.is_empty() {
         hits = collect_literal_hits(corpus.fragments.as_slice(), query, false);
@@ -866,7 +904,64 @@ fn literal_search(corpus: &SearchCorpus, query: &str, budget: usize) -> String {
             query
         );
     }
+    rank_literal_hits(&mut hits, scope);
     format_literal_results(&hits, budget)
+}
+
+const LITERAL_DECL_PREFIXES: &[&str] = &[
+    "const ",
+    "pub const ",
+    "static ",
+    "pub static ",
+    "fn ",
+    "pub fn ",
+    "struct ",
+    "pub struct ",
+    "enum ",
+    "pub enum ",
+    "trait ",
+    "pub trait ",
+    "type ",
+    "pub type ",
+    "class ",
+    "def ",
+];
+
+fn literal_line_is_declaration(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    LITERAL_DECL_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn literal_hit_is_declaration(lines: &[(usize, String)]) -> bool {
+    lines
+        .iter()
+        .any(|(_, line)| literal_line_is_declaration(line))
+}
+
+fn rank_literal_hits(hits: &mut [(&Fragment, Vec<(usize, String)>)], scope: SearchScope) {
+    hits.sort_by_key(|(fragment, lines)| {
+        let is_decl = literal_hit_is_declaration(lines);
+        if scope == SearchScope::Refs {
+            // Production call sites first, then declarations, then tests.
+            if fragment.in_test {
+                2u8
+            } else if is_decl {
+                1u8
+            } else {
+                0u8
+            }
+        } else {
+            // Declarations first; test fragments after production fragments.
+            match (fragment.in_test, is_decl) {
+                (false, true) => 0u8,
+                (true, true) => 1u8,
+                (false, false) => 2u8,
+                (true, false) => 3u8,
+            }
+        }
+    });
 }
 
 fn collect_literal_hits<'a>(
@@ -894,9 +989,6 @@ fn collect_literal_hits<'a>(
         }
         if !matched_lines.is_empty() {
             hits.push((fragment, matched_lines));
-            if hits.len() >= TOP_K {
-                break;
-            }
         }
     }
     hits
@@ -1708,11 +1800,49 @@ fn symbol_summary(entry: &OutlineEntry) -> Option<String> {
     Some(format!("{}{} {}", prefix, entry.kind.label(), name))
 }
 
+fn is_test_file_path(display: &str) -> bool {
+    let normalized = display.replace('\\', "/");
+    let mut parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    let file_name = parts.pop().unwrap_or("");
+    if file_name == "tests.rs"
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+    {
+        return true;
+    }
+    parts.iter().any(|part| *part == "tests")
+}
+
+fn test_module_start_line(lines: &[&str]) -> Option<usize> {
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#[cfg(test)]") {
+            return Some(idx + 1);
+        }
+        if let Some(rest) = trimmed.strip_prefix("mod tests") {
+            let boundary = rest.chars().next().map(|c| c.is_whitespace() || c == '{').unwrap_or(true);
+            if boundary {
+                return Some(idx + 1);
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("pub mod tests") {
+            let boundary = rest.chars().next().map(|c| c.is_whitespace() || c == '{').unwrap_or(true);
+            if boundary {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
+}
+
 fn collect_file_fragments(content: &str, display: &str, syntax: Syntax) -> Vec<Fragment> {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return Vec::new();
     }
+    let file_is_test = is_test_file_path(display);
+    let test_start = test_module_start_line(&lines);
+    let fragment_in_test = |start: usize| file_is_test || test_start.map(|s| start >= s).unwrap_or(false);
     let entries = parse_outline(content, syntax);
     let candidates: Vec<&OutlineEntry> = entries
         .iter()
@@ -1745,6 +1875,7 @@ fn collect_file_fragments(content: &str, display: &str, syntax: Syntax) -> Vec<F
                     start,
                     end,
                     text,
+                    in_test: fragment_in_test(start),
                 });
             }
             for flag in covered.iter_mut().take(end).skip(start - 1) {
@@ -1774,6 +1905,7 @@ fn collect_file_fragments(content: &str, display: &str, syntax: Syntax) -> Vec<F
                 start,
                 end,
                 text,
+                in_test: fragment_in_test(start),
             });
         }
     }
@@ -2542,6 +2674,117 @@ mod tests {
         let after = code_search(path, "after_edit_symbol").unwrap();
         assert!(after.contains("after_edit_symbol"), "{after}");
         assert!(!after.contains("before_edit_symbol"), "{after}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_refs_prefers_production_call_site_over_test_mentions() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("refs_prod_vs_tests");
+        fs::write(
+            dir.join("defs.rs"),
+            "pub fn refs_target_symbol() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("caller.rs"),
+            "pub fn production_caller() -> u32 {\n    refs_target_symbol()\n}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        let mut test_src = String::new();
+        for i in 0..12 {
+            test_src.push_str(&format!(
+                "#[test]\nfn test_case_{i}() {{\n    let a = refs_target_symbol();\n    let b = refs_target_symbol();\n    let c = refs_target_symbol();\n    assert_eq!(a + b + c, 3);\n}}\n"
+            ));
+        }
+        fs::write(dir.join("tests").join("refs_target_tests.rs"), test_src).unwrap();
+        fs::write(
+            dir.join("inline.rs"),
+            "pub fn inline_prod() -> u32 {\n    refs_target_symbol()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn inline_test() {\n        assert_eq!(refs_target_symbol(), 1);\n    }\n}\n",
+        )
+        .unwrap();
+
+        let out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "refs_target_symbol",
+            None,
+            Some("refs"),
+            false,
+        )
+        .unwrap();
+        let first_line = out.lines().next().unwrap_or("");
+        assert!(
+            !first_line.contains("tests/") && !first_line.contains("inline.rs:5-"),
+            "test fragment must not be first in refs scope: {out}"
+        );
+        let caller_pos = out.find("caller.rs:").expect("caller fragment missing");
+        let test_pos = out
+            .find("tests/refs_target_tests.rs:")
+            .expect("test fragment missing");
+        assert!(
+            caller_pos < test_pos,
+            "production call site must win over heavy test mentions: {out}"
+        );
+        let inline_prod = out
+            .find("inline.rs:1-3")
+            .expect("inline production fragment missing");
+        let inline_test = out
+            .find("inline.rs:9-11")
+            .expect("inline test fragment missing");
+        assert!(
+            inline_prod < inline_test,
+            "inline production call must rank above inline cfg(test): {out}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_search_literal_ranks_declaration_above_usage() {
+        let _guard = lock_search_tests();
+        let dir = temp_dir("literal_decl_rank");
+        fs::write(
+            dir.join("a_usage.rs"),
+            "pub fn page_cache_ttl_uses() -> u64 {\n    check_expiry(PAGE_CACHE_TTL);\n    compare_age(PAGE_CACHE_TTL);\n    PAGE_CACHE_TTL.as_secs()\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("z_const.rs"),
+            "const PAGE_CACHE_TTL: Duration = Duration::from_secs(300);\n",
+        )
+        .unwrap();
+
+        let default_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "PAGE_CACHE_TTL",
+            Some("literal"),
+            None,
+            false,
+        )
+        .unwrap();
+        let first_line = default_out.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("z_const.rs:"),
+            "literal mode must rank const declaration first: {default_out}"
+        );
+        assert!(
+            default_out.find("const PAGE_CACHE_TTL").is_some(),
+            "declaration line missing: {default_out}"
+        );
+
+        let refs_out = code_search_with_fields(
+            dir.to_str().unwrap(),
+            "PAGE_CACHE_TTL",
+            Some("literal"),
+            Some("refs"),
+            false,
+        )
+        .unwrap();
+        let refs_first = refs_out.lines().next().unwrap_or("");
+        assert!(
+            refs_first.contains("a_usage.rs:"),
+            "literal refs scope must rank production usage before declaration: {refs_out}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
