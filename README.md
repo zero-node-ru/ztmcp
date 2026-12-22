@@ -1,6 +1,6 @@
 # ztMCP — MCP Context Firewall & Zero-Text Agent Runtime
 
-> **Status: v0.2.x (Obscura + hybrid search) / v0.3.0 (Zero-Text bridge) — Rust, MIT**
+> **Status: v0.3.1 (Obscura + hybrid/literal search, edit cache invalidation, URL query cap) / v0.3.0 (Zero-Text bridge) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
@@ -57,16 +57,22 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
   - `total_chunks <= 32`: embed all chunks;
   - `total_chunks > 32`: `cap = (32 + total_chunks / 10).clamp(40, 96)`; the first 8 chunks are always preserved, the remaining slots go to the best BM25 chunks with a light positional bonus.
 - In-RAM LRU cache: 8 URLs, 300-second TTL, storing both parsed pages and computed embeddings.
+- Per-URL query cap (`v0.3.1`): each cached URL allows **2 unique queries** in the 300-second window. An identical `(url, query)` repeat is served from cache without spending an attempt; a 3rd unique query returns an explicit warning instead of refetching.
+- Full-list budget (`v0.3.1`): queries starting with `"list all ..."`, `"all ..."`, `"полный список ..."`, or `"все ..."` widen the `web_fetch` budget to `14` chunks / `3200 B` (`budget=14/3200B`).
 
 #### `[FS]` — repository outline and hybrid code search
 
 - `code_outline { path, depth }`: compact symbol/line skeleton with function bodies omitted. Large trees and busy directories (>16 entries) are folded even when `depth` is explicit.
-- `code_search { path, query }`: hybrid retrieval with:
+- `code_search { path, query, mode?, scope?, refresh? }` (`v0.3.1`):
+  - `mode: "hybrid" | "literal"` — `hybrid` (default) does BM25 + semantic retrieval; `literal` searches exact substrings in RAM fragments (exact case first, then case-insensitive fallback) with line numbers, up to 6 fragments / 2800 B, ranking declarations first by default and production call sites first when `scope: "refs"`.
+  - `scope: "all" | "defs" | "refs"` — `all` uses the `1.35x` definition boost; `defs` raises the declaration boost to `1.8x`; `refs` targets call sites (declarations ×`0.5`, production call sites ×`1.4`, test fragments ×`0.25`).
+  - `refresh: bool` — `true` force-rereads the tree from disk, bypassing `FragmentCache`.
   - a cached compact `Bm25Index` (`u32` term IDs + postings lists);
   - identifier splitting for `camelCase` and `snake_case` (`LoopGuard` → `loop guard`, `PageCache` → `page cache`);
   - semantic reranking with the shared lazy `BAAI/bge-m3` embedder;
-  - `rrf_fuse` over BM25 and dense cosine scores with a `1.35x` definition boost.
-- Per-path `FragmentCacheEntry` (LRU of 4 paths, validated by file count/bytes/mtime) stores fragments, the BM25 index and embeddings, so repeated searches do not rebuild the corpus or re-embed unchanged fragments.
+  - `rrf_fuse` over BM25 and dense cosine scores.
+- Indexing covers source files plus `.md`, `.toml`, `.yaml`, `.yml`, `.json`, `.proto`, and `Dockerfile`; lock files (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`) are skipped.
+- Per-path `FragmentCacheEntry` (LRU of 4 paths, validated by file count/bytes/mtime) stores fragments, the BM25 index and embeddings, so repeated searches do not rebuild the corpus or re-embed unchanged fragments. Successful `edit_file` calls automatically invalidate `FragmentCache` (`invalidate_fragment_cache()`), so the next search sees fresh content.
 - Without the `bge-m3` feature or model weights, the path remains pure-Rust BM25 with no external dependencies.
 
 #### `[MCP]` — external server multiplexer
@@ -221,7 +227,9 @@ BGE-M3 weights are optional. If they are absent, the embedder falls back to the 
 ```text
 tmcp_exec { cmd: "code_outline { path: \"/repo\", depth: 1 }" }
 tmcp_exec { cmd: "code_search { path: \"/repo\", query: \"checkpoint rollback KV state\" }" }
+tmcp_exec { cmd: "code_search { path: \"/repo\", query: \"0xDEADBEEF\", mode: \"literal\", scope: \"refs\", refresh: true }" }
 tmcp_exec { cmd: "web_fetch { url: \"https://example.com/article\", query: \"your topic keywords\" }" }
+tmcp_exec { cmd: "web_fetch { url: \"https://example.com/docs\", query: \"list all endpoints\" }" }
 tmcp_exec { cmd: "read_file { path: \"/repo/src/lib.rs\", start_line: 1, end_line: 80 }" }
 ```
 

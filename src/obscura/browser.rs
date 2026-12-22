@@ -103,6 +103,8 @@ pub const BASE_MAX_CHUNKS: usize = 5;
 pub const BASE_MAX_BYTES: usize = 1500;
 pub const WIDE_MAX_CHUNKS: usize = 9;
 pub const WIDE_MAX_BYTES: usize = 3000;
+pub const LIST_MAX_CHUNKS: usize = 14;
+pub const LIST_MAX_BYTES: usize = 3200;
 pub const ADAPTIVE_BLOCK_THRESHOLD: usize = 60;
 pub const ADAPTIVE_BYTES_THRESHOLD: usize = 150_000;
 pub const ADAPTIVE_TERM_THRESHOLD: usize = 4;
@@ -125,6 +127,13 @@ impl AdaptiveBudget {
         Self {
             max_chunks: WIDE_MAX_CHUNKS,
             max_bytes: WIDE_MAX_BYTES,
+        }
+    }
+
+    pub const fn list_all() -> Self {
+        Self {
+            max_chunks: LIST_MAX_CHUNKS,
+            max_bytes: LIST_MAX_BYTES,
         }
     }
 
@@ -174,6 +183,9 @@ impl AdaptiveBudget {
         query: &str,
         domain_is_large: bool,
     ) -> Self {
+        if is_full_list_query(query) {
+            return Self::list_all();
+        }
         Self::select(
             blocks,
             fetched_bytes,
@@ -196,6 +208,15 @@ impl AdaptiveBudget {
 
 pub fn unique_query_terms(query: &str) -> usize {
     tokenize(query).into_iter().collect::<HashSet<_>>().len()
+}
+
+/// Full-list intent: asks the model-facing tool for a wider 14-chunk/3200 B
+/// reply instead of the compact 5/1500 B or 9/3000 B adaptive budgets.
+pub fn is_full_list_query(query: &str) -> bool {
+    let normalized = query.trim_start().to_lowercase();
+    ["list all", "all ", "полный список", "все "]
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
 }
 
 fn adaptive_enabled_env() -> bool {
@@ -236,22 +257,31 @@ pub struct AdaptiveFacts {
 /// In-RAM LRU cache of parsed pages and their chunk embeddings.
 const PAGE_CACHE_CAPACITY: usize = 8;
 const PAGE_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_UNIQUE_QUERIES_PER_URL: usize = 2;
 
 #[derive(Clone)]
-struct CachedPage {
+struct PageCacheEntry {
     page: ParsedPage,
     index: RagIndex,
     item_count: usize,
     fetched_at: Instant,
+    queries: HashSet<String>,
+}
+
+enum QueryAdmission {
+    Cached(PageCacheEntry),
+    Fetch,
+    LimitReached,
 }
 
 #[derive(Default)]
 struct PageCache {
-    entries: Vec<(String, CachedPage)>,
+    entries: Vec<(String, PageCacheEntry)>,
 }
 
 impl PageCache {
-    fn get(&mut self, url: &str) -> Option<CachedPage> {
+    #[cfg(test)]
+    fn get(&mut self, url: &str) -> Option<PageCacheEntry> {
         let now = Instant::now();
         let pos = self.entries.iter().position(|(key, _)| key == url)?;
         if now.duration_since(self.entries[pos].1.fetched_at) > PAGE_CACHE_TTL {
@@ -265,19 +295,75 @@ impl PageCache {
         Some(cached)
     }
 
+    /// Admit a normalized query for `url`: identical repeats reuse the cache
+    /// without spending an attempt, a new unique query is admitted up to the
+    /// 2-query window, and the third unique query is rejected.
+    fn get_or_admit_query(&mut self, url: &str, query_key: &str) -> QueryAdmission {
+        let now = Instant::now();
+        let pos = match self.entries.iter().position(|(key, _)| key == url) {
+            Some(pos) => pos,
+            None => return QueryAdmission::Fetch,
+        };
+        if now.duration_since(self.entries[pos].1.fetched_at) > PAGE_CACHE_TTL {
+            self.entries.remove(pos);
+            return QueryAdmission::Fetch;
+        }
+        let already_seen = self.entries[pos].1.queries.contains(query_key);
+        if !already_seen && self.entries[pos].1.queries.len() >= MAX_UNIQUE_QUERIES_PER_URL {
+            return QueryAdmission::LimitReached;
+        }
+        if !already_seen {
+            self.entries[pos].1.queries.insert(query_key.to_string());
+        }
+        let entry = self.entries.remove(pos);
+        let cached = entry.1.clone();
+        self.entries.push(entry);
+        QueryAdmission::Cached(cached)
+    }
+
+    #[cfg(test)]
     fn put(&mut self, url: &str, page: ParsedPage, index: RagIndex, item_count: usize) {
+        self.put_with_query(url, page, index, item_count, None);
+    }
+
+    fn put_with_query(
+        &mut self,
+        url: &str,
+        page: ParsedPage,
+        index: RagIndex,
+        item_count: usize,
+        query_key: Option<&str>,
+    ) {
         self.entries.retain(|(key, _)| key != url);
+        let mut queries = HashSet::new();
+        if let Some(query) = query_key {
+            queries.insert(query.to_string());
+        }
         self.entries.push((
             url.to_string(),
-            CachedPage {
+            PageCacheEntry {
                 page,
                 index,
                 item_count,
                 fetched_at: Instant::now(),
+                queries,
             },
         ));
         while self.entries.len() > PAGE_CACHE_CAPACITY {
             self.entries.remove(0);
+        }
+    }
+
+    /// Store refreshed embeddings for an already admitted URL without losing
+    /// its unique-query set or original fetch timestamp.
+    fn update_cached(&mut self, url: &str, page: ParsedPage, index: RagIndex, item_count: usize) {
+        if let Some(pos) = self.entries.iter().position(|(key, _)| key == url) {
+            let entry = &mut self.entries[pos].1;
+            entry.page = page;
+            entry.index = index;
+            entry.item_count = item_count;
+        } else {
+            self.put_with_query(url, page, index, item_count, None);
         }
     }
 
@@ -590,29 +676,53 @@ fn rank_index_with_budget(
     Ok(ranked)
 }
 
+fn normalize_cache_query(query: &str) -> String {
+    effective_query(query)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 async fn load_or_build_cached_index(
     session: &mut BrowserSession,
     url: &str,
     query: &str,
 ) -> Result<(ParsedPage, RagIndex, usize), String> {
-    let cached = page_cache()
+    let query_key = normalize_cache_query(query);
+    let admission = page_cache()
         .lock()
-        .ok()
-        .and_then(|mut cache| cache.get(url));
-    if let Some(mut cached) = cached {
-        // Reuse parsed page and every chunk embedding already computed for
-        // earlier queries; embed only new adaptive candidates.
-        embed_dense_candidates(&mut cached.index, session.embedder.as_ref(), query)?;
-        if let Ok(mut cache) = page_cache().lock() {
-            cache.put(url, cached.page.clone(), cached.index.clone(), cached.item_count);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_admit_query(url, &query_key);
+    match admission {
+        QueryAdmission::LimitReached => {
+            return Err(format!(
+                "web_fetch unique-query limit reached for {} (2/2 in current 300s cache window). Answer from already returned facts, check another URL, or retry after cache expiry.",
+                url
+            ));
         }
-        return Ok((cached.page, cached.index, cached.item_count));
+        QueryAdmission::Cached(mut cached) => {
+            // Reuse parsed page and every chunk embedding already computed for
+            // earlier queries; embed only new adaptive candidates.
+            embed_dense_candidates(&mut cached.index, session.embedder.as_ref(), query)?;
+            if let Ok(mut cache) = page_cache().lock() {
+                cache.update_cached(url, cached.page.clone(), cached.index.clone(), cached.item_count);
+            }
+            return Ok((cached.page, cached.index, cached.item_count));
+        }
+        QueryAdmission::Fetch => {}
     }
 
     let page = session.fetch_page(url).await?;
     let (item_count, index) = build_index_for_page(&page, query, session.embedder.clone()).await?;
     if let Ok(mut cache) = page_cache().lock() {
-        cache.put(url, page.clone(), index.clone(), item_count);
+        cache.put_with_query(
+            url,
+            page.clone(),
+            index.clone(),
+            item_count,
+            Some(&query_key),
+        );
     }
     Ok((page, index, item_count))
 }
@@ -1228,4 +1338,220 @@ mod tests {
             assert_eq!(session.embedder.model_id(), "hashing-fallback-v1");
         }
     }
+    #[test]
+    fn full_list_queries_select_14_chunk_3200b_budget() {
+        assert_eq!(
+            AdaptiveBudget::for_page(10, 50_000, "list all files", false),
+            AdaptiveBudget::list_all()
+        );
+        assert_eq!(AdaptiveBudget::list_all().label(), "14/3200B");
+        assert_eq!(
+            AdaptiveBudget::for_page(200, 500_000, "ALL modules", false),
+            AdaptiveBudget::list_all()
+        );
+        assert_eq!(
+            AdaptiveBudget::for_page(10, 1000, "Полный список статей", false),
+            AdaptiveBudget::list_all()
+        );
+        assert_eq!(
+            AdaptiveBudget::for_page(10, 1000, "все разделы документации", false),
+            AdaptiveBudget::list_all()
+        );
+        assert!(!is_full_list_query("list every module"));
+        assert!(!is_full_list_query("overview of modules"));
+        assert_eq!(LIST_MAX_CHUNKS, 14);
+        assert_eq!(LIST_MAX_BYTES, 3200);
+    }
+
+    #[test]
+    fn page_cache_limits_two_unique_queries_and_resets_on_ttl() {
+        let mut cache = PageCache::default();
+        let url = "https://example.test/query-limit";
+        let page = parsed_from_html(url, "<html><body><p>cache</p></body></html>");
+        cache.put_with_query(
+            url,
+            page.clone(),
+            RagIndex::from_chunks(Vec::new()),
+            1,
+            Some(&normalize_cache_query("Alpha Sensors")),
+        );
+        assert!(matches!(
+            cache.get_or_admit_query(url, &normalize_cache_query("alpha sensors")),
+            QueryAdmission::Cached(_)
+        ));
+        assert!(matches!(
+            cache.get_or_admit_query(url, &normalize_cache_query("beta pressure")),
+            QueryAdmission::Cached(_)
+        ));
+        assert!(matches!(
+            cache.get_or_admit_query(url, &normalize_cache_query("alpha sensors")),
+            QueryAdmission::Cached(_)
+        ));
+        assert!(matches!(
+            cache.get_or_admit_query(url, &normalize_cache_query("gamma temperature")),
+            QueryAdmission::LimitReached
+        ));
+        if let Some((_, entry)) = cache.entries.iter_mut().find(|(key, _)| key == url) {
+            entry.fetched_at = Instant::now() - Duration::from_secs(301);
+        }
+        assert!(matches!(
+            cache.get_or_admit_query(url, &normalize_cache_query("gamma temperature")),
+            QueryAdmission::Fetch
+        ));
+        assert!(cache.get(url).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_fetch_caps_unique_queries_per_url_and_allows_identical_repeat() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_srv = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    break;
+                };
+                requests_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = "<html><body><h1>Alpha Fact</h1><p>Alpha sensors and batteries details.</p><h2>Beta Fact</h2><p>Beta temperature and pressure details.</p><h2>Gamma Fact</h2><p>Gamma pressure and humidity details.</p></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{}/capped", addr);
+        let url1 = url.clone();
+        let first = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url1, "alpha sensors batteries")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(first.contains("Alpha"), "{first}");
+
+        // Identical query after normalization is served from cache, no attempt spent.
+        let url2 = url.clone();
+        let repeat = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url2, "  ALPHA   sensors batteries ")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(repeat.contains("Alpha"), "{repeat}");
+
+        // Second unique query is admitted from the cached page.
+        let url3 = url.clone();
+        let second = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url3, "beta temperature pressure")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(second.contains("Beta"), "{second}");
+
+        // Repeating the first query still does not spend the third attempt.
+        let url4 = url.clone();
+        let repeat2 = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url4, "alpha sensors batteries")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(repeat2.contains("Alpha"), "{repeat2}");
+
+        // Third unique query is rejected with the exact warning text.
+        let url5 = url.clone();
+        let third = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url5, "gamma humidity details")
+        })
+        .await
+        .unwrap();
+        let err = third.expect_err("third unique query must be rejected");
+        assert_eq!(
+            err,
+            format!(
+                "web_fetch unique-query limit reached for {} (2/2 in current 300s cache window). Answer from already returned facts, check another URL, or retry after cache expiry.",
+                url
+            )
+        );
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "unique query repeats and follow-ups must reuse the cached page"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_all_web_fetch_uses_wider_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut body = String::from("<html><body>");
+            for i in 0..18 {
+                body.push_str(&format!(
+                    "<p>list all module {} value {}</p>",
+                    i,
+                    1000 + i
+                ));
+            }
+            body.push_str("</body></html>");
+            loop {
+                let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    break;
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{}/list", addr);
+        let out = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url, "list all modules")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(out.contains("budget=14/3200B"), "{out}");
+        assert!(out.contains("top=14"), "{out}");
+        assert!(out.len() <= 3600, "list output too large: {}", out.len());
+        server.await.unwrap();
+    }
+
 }

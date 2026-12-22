@@ -32,10 +32,26 @@ fn run_mcp_stdio_bridge(workers: TaskManager) {
                 "jsonrpc": "2.0", "id": id,
                 "result": { "protocolVersion": "2024-11-05", "serverInfo": { "name": "tmcp", "version": "0.1.0" }, "capabilities": { "tools": {} } }
             }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0", "id": id,
-                "result": { "tools": [{ "name": "tmcp_exec", "description": build_bios_prompt(), "inputSchema": { "type": "object", "properties": { "cmd": { "type": "string" } }, "required": ["cmd"] } }] }
-            }),
+            "tools/list" => {
+                let cmd_schema_hint = mcp_cmd_schema_hint();
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "tools": [{
+                        "name": "tmcp_exec",
+                        "description": build_bios_prompt(),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "cmd": {
+                                    "type": "string",
+                                    "description": cmd_schema_hint
+                                }
+                            },
+                            "required": ["cmd"]
+                        }
+                    }] }
+                })
+            }
             "tools/call" => {
                 let cmd = req["params"]["arguments"]["cmd"].as_str().unwrap_or("");
                 let text = match guard.check_and_record(cmd) {
@@ -52,6 +68,16 @@ fn run_mcp_stdio_bridge(workers: TaskManager) {
         let _ = writeln!(stdout, "{}", resp);
         let _ = stdout.flush();
     }
+}
+
+fn mcp_cmd_schema_hint() -> String {
+    [
+        "Single compact tMCP command string, e.g. <CMD>code_search { path: \"/repo\", query: \"0xdeadbeef\", mode: \"literal\", scope: \"refs\", refresh: true }</CMD>.",
+        "v0.3.1 signatures:",
+        "- code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }",
+        "- web_fetch { url: String, query: String } — query may start with \"list all ...\" (also \"all ...\", \"полный список ...\", \"все ...\") for the wider 14-line / 3200B list budget; 2 unique queries per URL in the 300s cache.",
+    ]
+    .join("\n")
 }
 
 async fn run_autonomous_cli(task: String, workers: TaskManager) {
