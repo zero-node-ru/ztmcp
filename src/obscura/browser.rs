@@ -1,0 +1,1231 @@
+use super::dom::{parse_html, TextBlock};
+use super::js::{extract_embedded_data_from_arena, EmbeddedData, EmbeddedKind};
+use super::net::{HttpClient, NetConfig};
+use super::profile::{host_of, DomainProfiles, DEFAULT_PROFILE_PATH};
+use crate::rag::pipeline::{
+    build_index_from_stream, embed_dense_candidates, HashingEmbedder, RagIndex, RankedChunk,
+    StreamConfig,
+};
+use crate::rag::{tokenize, ArenaTextExtractor, ChunkEmbedder};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub struct BrowserSession {
+    client: HttpClient,
+    cookies: BTreeMap<String, String>,
+    history: Vec<String>,
+    embedder: Arc<dyn ChunkEmbedder>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedPage {
+    pub final_url: String,
+    pub fetched_bytes: usize,
+    pub truncated: bool,
+    pub blocks: Vec<TextBlock>,
+    pub embedded: Vec<EmbeddedData>,
+}
+
+impl ParsedPage {
+    /// Parse an in-memory HTML document through Obscura DOM/JS extraction.
+    pub fn from_html(url: &str, html: &str) -> Self {
+        let arena = parse_html(html);
+        let blocks = arena.extract_blocks();
+        let embedded = extract_embedded_data_from_arena(&arena);
+        Self {
+            final_url: url.to_string(),
+            fetched_bytes: html.len(),
+            truncated: false,
+            blocks,
+            embedded,
+        }
+    }
+
+    pub fn stream_items(&self) -> Vec<String> {
+        let mut items: Vec<String> = self
+            .blocks
+            .iter()
+            .map(TextBlock::render)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        // JSON-LD mirrors article metadata that is already present in the DOM.
+        // Once real text blocks exist, feeding the raw `ld+json` dump into RAG
+        // only adds boilerplate (`@type`, `headline`, ...) to `<REP>`.
+        let has_text_blocks = !items.is_empty();
+        let dom_chars: usize = items.iter().map(|s| s.chars().count()).sum();
+        // State variables (`__PINIA_STATE__`, `__NUXT__`, `__INITIAL_STATE__`)
+        // repeat DOM content as JSON, with HTML strings and metadata keys. Keep
+        // them only as a fallback for SPA shells that render almost no DOM text.
+        let suppress_state = has_text_blocks && dom_chars >= 400;
+        for data in &self.embedded {
+            if has_text_blocks && data.kind == EmbeddedKind::JsonLd {
+                continue;
+            }
+            if suppress_state && data.kind == EmbeddedKind::StateVariable {
+                continue;
+            }
+            let text = data.searchable_text();
+            if !text.trim().is_empty() {
+                items.push(text);
+            }
+        }
+        items
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PageStats {
+    pub final_url: String,
+    pub fetched_bytes: usize,
+    pub blocks: usize,
+    pub embedded: usize,
+    pub truncated: bool,
+}
+
+impl PageStats {
+    pub fn from_page(page: &ParsedPage) -> Self {
+        Self {
+            final_url: page.final_url.clone(),
+            fetched_bytes: page.fetched_bytes,
+            blocks: page.blocks.len(),
+            embedded: page.embedded.len(),
+            truncated: page.truncated,
+        }
+    }
+}
+
+/// Output budget for a `web_fetch` rep: how many top chunks and how many raw
+/// bytes of clean facts may reach the model context.
+pub const BASE_MAX_CHUNKS: usize = 5;
+pub const BASE_MAX_BYTES: usize = 1500;
+pub const WIDE_MAX_CHUNKS: usize = 9;
+pub const WIDE_MAX_BYTES: usize = 3000;
+pub const ADAPTIVE_BLOCK_THRESHOLD: usize = 60;
+pub const ADAPTIVE_BYTES_THRESHOLD: usize = 150_000;
+pub const ADAPTIVE_TERM_THRESHOLD: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveBudget {
+    pub max_chunks: usize,
+    pub max_bytes: usize,
+}
+
+impl AdaptiveBudget {
+    pub const fn compact() -> Self {
+        Self {
+            max_chunks: BASE_MAX_CHUNKS,
+            max_bytes: BASE_MAX_BYTES,
+        }
+    }
+
+    pub const fn wide() -> Self {
+        Self {
+            max_chunks: WIDE_MAX_CHUNKS,
+            max_bytes: WIDE_MAX_BYTES,
+        }
+    }
+
+    /// Legacy fixed top-5 without a byte cap (`ZTMCP_ADAPTIVE=0`).
+    pub const fn fixed_top5() -> Self {
+        Self {
+            max_chunks: BASE_MAX_CHUNKS,
+            max_bytes: usize::MAX,
+        }
+    }
+
+    /// Pure budget decision: compact `5/1500B`, or wide `9/3000B` when the
+    /// page is block-rich/heavy, the query has >= 4 unique terms, or the host
+    /// profile already marks this domain as large.
+    pub fn select(
+        blocks: usize,
+        fetched_bytes: usize,
+        query_terms: usize,
+        domain_is_large: bool,
+        adaptive_enabled: bool,
+        rep_budget_bytes: Option<usize>,
+    ) -> Self {
+        let mut budget = if !adaptive_enabled {
+            Self::fixed_top5()
+        } else if blocks >= ADAPTIVE_BLOCK_THRESHOLD
+            || fetched_bytes >= ADAPTIVE_BYTES_THRESHOLD
+            || query_terms >= ADAPTIVE_TERM_THRESHOLD
+            || domain_is_large
+        {
+            Self::wide()
+        } else {
+            Self::compact()
+        };
+        if let Some(bytes) = rep_budget_bytes {
+            if bytes > 0 {
+                budget.max_bytes = bytes;
+            }
+        }
+        budget
+    }
+
+    /// Budget for one page, honouring `ZTMCP_ADAPTIVE` and
+    /// `ZTMCP_REP_BUDGET_BYTES`.
+    pub fn for_page(
+        blocks: usize,
+        fetched_bytes: usize,
+        query: &str,
+        domain_is_large: bool,
+    ) -> Self {
+        Self::select(
+            blocks,
+            fetched_bytes,
+            unique_query_terms(query),
+            domain_is_large,
+            adaptive_enabled_env(),
+            rep_budget_bytes_env(),
+        )
+    }
+
+    /// Short marker for the `web_fetch_zt` header, e.g. `9/3000B`.
+    pub fn label(&self) -> String {
+        if self.max_bytes == usize::MAX {
+            format!("{}/unbounded", self.max_chunks)
+        } else {
+            format!("{}/{}B", self.max_chunks, self.max_bytes)
+        }
+    }
+}
+
+pub fn unique_query_terms(query: &str) -> usize {
+    tokenize(query).into_iter().collect::<HashSet<_>>().len()
+}
+
+fn adaptive_enabled_env() -> bool {
+    match std::env::var("ZTMCP_ADAPTIVE") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn rep_budget_bytes_env() -> Option<usize> {
+    std::env::var("ZTMCP_REP_BUDGET_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|bytes| *bytes > 0)
+}
+
+fn profile_cache_path() -> PathBuf {
+    std::env::var("ZTMCP_PROFILE_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PROFILE_PATH))
+}
+
+/// Result of an adaptive `web_fetch`: clean facts, the chosen budget and the
+/// page stats used to update the domain profile.
+#[derive(Debug, Clone)]
+pub struct AdaptiveFacts {
+    pub facts: Vec<String>,
+    pub budget: AdaptiveBudget,
+    pub stats: PageStats,
+    pub item_count: usize,
+}
+
+/// In-RAM LRU cache of parsed pages and their chunk embeddings.
+const PAGE_CACHE_CAPACITY: usize = 8;
+const PAGE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+struct CachedPage {
+    page: ParsedPage,
+    index: RagIndex,
+    item_count: usize,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+struct PageCache {
+    entries: Vec<(String, CachedPage)>,
+}
+
+impl PageCache {
+    fn get(&mut self, url: &str) -> Option<CachedPage> {
+        let now = Instant::now();
+        let pos = self.entries.iter().position(|(key, _)| key == url)?;
+        if now.duration_since(self.entries[pos].1.fetched_at) > PAGE_CACHE_TTL {
+            self.entries.remove(pos);
+            return None;
+        }
+        // Move the accessed entry to the most-recent end (LRU).
+        let entry = self.entries.remove(pos);
+        let cached = entry.1.clone();
+        self.entries.push(entry);
+        Some(cached)
+    }
+
+    fn put(&mut self, url: &str, page: ParsedPage, index: RagIndex, item_count: usize) {
+        self.entries.retain(|(key, _)| key != url);
+        self.entries.push((
+            url.to_string(),
+            CachedPage {
+                page,
+                index,
+                item_count,
+                fetched_at: Instant::now(),
+            },
+        ));
+        while self.entries.len() > PAGE_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn page_cache() -> &'static Mutex<PageCache> {
+    static CACHE: OnceLock<Mutex<PageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PageCache::default()))
+}
+
+#[derive(Debug, Default, Clone)]
+struct PassthroughTextExtractor;
+
+impl ArenaTextExtractor for PassthroughTextExtractor {
+    fn extract_text(&self, raw: &str) -> Vec<String> {
+        if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![raw.to_string()]
+        }
+    }
+}
+
+/// Default embedder for new browser sessions: the lazy `BAAI/bge-m3` ONNX
+/// embedder when the optional `bge-m3` feature is enabled and model weights
+/// are available, otherwise the deterministic hashing fallback.
+fn default_embedder() -> Arc<dyn ChunkEmbedder> {
+    #[cfg(feature = "bge-m3")]
+    {
+        if let Some(embedder) = crate::rag::bge_m3::BgeM3Embedder::shared_default() {
+            return embedder;
+        }
+    }
+    Arc::new(HashingEmbedder::default())
+}
+
+impl BrowserSession {
+    pub fn new() -> Result<Self, String> {
+        Self::with_config(NetConfig::default())
+    }
+
+    pub fn with_config(cfg: NetConfig) -> Result<Self, String> {
+        Self::with_config_and_embedder(cfg, default_embedder())
+    }
+
+    /// Inject a custom embedder (for example a lazy-loaded `bge-m3`) without
+    /// touching the browser/filtering logic.
+    pub fn with_embedder(embedder: Arc<dyn ChunkEmbedder>) -> Result<Self, String> {
+        Self::with_config_and_embedder(NetConfig::default(), embedder)
+    }
+
+    pub fn with_config_and_embedder(
+        cfg: NetConfig,
+        embedder: Arc<dyn ChunkEmbedder>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            client: HttpClient::new(cfg)?,
+            cookies: BTreeMap::new(),
+            history: Vec::new(),
+            embedder,
+        })
+    }
+
+    pub fn cookies(&self) -> &BTreeMap<String, String> {
+        &self.cookies
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn clear_state(&mut self) {
+        self.cookies.clear();
+        self.history.clear();
+    }
+
+    fn cookie_header(&self) -> Option<String> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        Some(
+            self.cookies
+                .iter()
+                .map(|(k, v)| format!("{}={}", k, v))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+
+    fn store_cookies(&mut self, set_cookies: &[String]) {
+        for raw in set_cookies {
+            let first = raw.split(';').next().unwrap_or("").trim();
+            if let Some((name, value)) = first.split_once('=') {
+                let name = name.trim();
+                let value = value.trim();
+                if !name.is_empty() {
+                    if value.is_empty() {
+                        self.cookies.remove(name);
+                    } else {
+                        self.cookies.insert(name.to_string(), value.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fetch, parse DOM/JS and return a parsed page without filtering.
+    pub async fn fetch_page(&mut self, url: &str) -> Result<ParsedPage, String> {
+        let cookie_header = self.cookie_header();
+        let response = self.client.fetch(url, cookie_header.as_deref()).await?;
+        self.store_cookies(&response.set_cookies);
+
+        if !(200..300).contains(&response.status) {
+            return Err(format!(
+                "web_fetch HTTP {} for {}",
+                response.status, response.final_url
+            ));
+        }
+
+        self.history.push(response.final_url.clone());
+        let arena = parse_html(&response.body);
+        let blocks = arena.extract_blocks();
+        let embedded = extract_embedded_data_from_arena(&arena);
+        Ok(ParsedPage {
+            final_url: response.final_url,
+            fetched_bytes: response.bytes_received,
+            truncated: response.truncated,
+            blocks,
+            embedded,
+        })
+    }
+
+    /// Fetch a page and stream extracted text/JS nodes into the RAG channel.
+    pub async fn fetch_and_stream(
+        &mut self,
+        url: &str,
+        tx: mpsc::Sender<String>,
+    ) -> Result<PageStats, String> {
+        let page = self.fetch_page(url).await?;
+        let stats = PageStats {
+            final_url: page.final_url.clone(),
+            fetched_bytes: page.fetched_bytes,
+            blocks: page.blocks.len(),
+            embedded: page.embedded.len(),
+            truncated: page.truncated,
+        };
+        for item in page.stream_items() {
+            if tx.send(item).await.is_err() {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+
+    pub async fn fetch_and_filter(
+        &mut self,
+        url: &str,
+        query: &str,
+        top_k: usize,
+    ) -> Result<String, String> {
+        let page = self.fetch_page(url).await?;
+        filter_page_with_embedder(&page, query, top_k, self.embedder.clone()).await
+    }
+}
+
+/// Blocking helper used by the synchronous `<CMD>` tool dispatcher.
+/// Uses the adaptive rep budget and the per-host domain profile.
+pub fn fetch_and_filter_blocking(url: &str, query: &str) -> Result<String, String> {
+    let url = url.to_string();
+    let query = query.to_string();
+    block_on(async move {
+        let mut session = BrowserSession::new()?;
+        let effective_query = effective_query(&query).to_string();
+        let (page, index, item_count) =
+            load_or_build_cached_index(&mut session, &url, &effective_query).await?;
+        let path = profile_cache_path();
+        let host = host_of(&page.final_url);
+        let mut profiles = DomainProfiles::load(&path);
+        let budget = AdaptiveBudget::for_page(
+            page.blocks.len(),
+            page.fetched_bytes,
+            &effective_query,
+            profiles.is_large(&host),
+        );
+        let ranked = rank_index_with_budget(
+            &index,
+            &effective_query,
+            budget,
+            session.embedder.as_ref(),
+        )?;
+        profiles.record(
+            &host,
+            page.fetched_bytes,
+            page.blocks.len(),
+            budget.max_chunks,
+            budget.max_bytes,
+        );
+        let _ = profiles.save(&path);
+        Ok(format_results(
+            &page,
+            item_count,
+            &effective_query,
+            &ranked,
+            Some(budget),
+        ))
+    })?
+}
+
+/// Stream parsed blocks/embedded JS data via mpsc into the BM25+RRF RAG filter.
+pub async fn filter_page(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+) -> Result<String, String> {
+    filter_page_with_embedder(
+        page,
+        query,
+        top_k,
+        Arc::new(HashingEmbedder::default()),
+    )
+    .await
+}
+
+async fn rank_page(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<(usize, String, Vec<RankedChunk>), String> {
+    let budget = AdaptiveBudget {
+        max_chunks: top_k.max(1),
+        max_bytes: usize::MAX,
+    };
+    rank_page_with_budget(page, query, budget, embedder).await
+}
+
+fn effective_query(query: &str) -> &str {
+    if query.trim().is_empty() {
+        "main content"
+    } else {
+        query.trim()
+    }
+}
+
+async fn build_index_for_page(
+    page: &ParsedPage,
+    query: &str,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<(usize, RagIndex), String> {
+    let items = page.stream_items();
+    let item_count = items.len();
+    if items.is_empty() {
+        return Err("web_fetch: no readable text extracted".to_string());
+    }
+    let (tx, rx) = mpsc::channel::<String>(64);
+    tokio::spawn(async move {
+        for item in items {
+            if tx.send(item).await.is_err() {
+                break;
+            }
+        }
+    });
+    let extractor: Arc<dyn ArenaTextExtractor> = Arc::new(PassthroughTextExtractor);
+    let index = build_index_from_stream(
+        extractor,
+        embedder,
+        rx,
+        query,
+        StreamConfig::default(),
+    )
+    .await?;
+    if index.is_empty() {
+        return Err("web_fetch: no readable text extracted".to_string());
+    }
+    Ok((item_count, index))
+}
+
+fn rank_index_with_budget(
+    index: &RagIndex,
+    query: &str,
+    budget: AdaptiveBudget,
+    embedder: &dyn ChunkEmbedder,
+) -> Result<Vec<RankedChunk>, String> {
+    let query_embedding = embedder
+        .embed_batch(&[query.to_string()])?
+        .into_iter()
+        .next();
+    let max_chunks = budget.max_chunks.max(1);
+    // Legacy fixed top-5 (`ZTMCP_ADAPTIVE=0`) keeps the old ordering exactly:
+    // no byte cap and no query-aspect novelty bonus (honest A/B).
+    let legacy_fixed = budget.max_chunks == BASE_MAX_CHUNKS && budget.max_bytes == usize::MAX;
+    let mut ranked = if legacy_fixed {
+        index.rank(query, query_embedding.as_deref(), max_chunks, 60.0)
+    } else {
+        index.rank_with_budget(
+            query,
+            query_embedding.as_deref(),
+            max_chunks,
+            budget.max_bytes,
+            60.0,
+        )
+    };
+    if ranked.is_empty() {
+        ranked = fallback_top_chunks(index, max_chunks);
+    }
+    Ok(ranked)
+}
+
+async fn load_or_build_cached_index(
+    session: &mut BrowserSession,
+    url: &str,
+    query: &str,
+) -> Result<(ParsedPage, RagIndex, usize), String> {
+    let cached = page_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get(url));
+    if let Some(mut cached) = cached {
+        // Reuse parsed page and every chunk embedding already computed for
+        // earlier queries; embed only new adaptive candidates.
+        embed_dense_candidates(&mut cached.index, session.embedder.as_ref(), query)?;
+        if let Ok(mut cache) = page_cache().lock() {
+            cache.put(url, cached.page.clone(), cached.index.clone(), cached.item_count);
+        }
+        return Ok((cached.page, cached.index, cached.item_count));
+    }
+
+    let page = session.fetch_page(url).await?;
+    let (item_count, index) = build_index_for_page(&page, query, session.embedder.clone()).await?;
+    if let Ok(mut cache) = page_cache().lock() {
+        cache.put(url, page.clone(), index.clone(), item_count);
+    }
+    Ok((page, index, item_count))
+}
+
+async fn rank_page_with_budget(
+    page: &ParsedPage,
+    query: &str,
+    budget: AdaptiveBudget,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<(usize, String, Vec<RankedChunk>), String> {
+    let effective_query = effective_query(query);
+    let (item_count, index) =
+        build_index_for_page(page, effective_query, embedder.clone()).await?;
+    let ranked = rank_index_with_budget(&index, effective_query, budget, embedder.as_ref())?;
+    Ok((item_count, effective_query.to_string(), ranked))
+}
+
+pub async fn filter_page_with_embedder(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<String, String> {
+    let (item_count, effective_query, ranked) = rank_page(page, query, top_k, embedder).await?;
+    Ok(format_results(page, item_count, &effective_query, &ranked, None))
+}
+
+/// Return only the top-ranked clean chunk texts after in-RAM BM25+RRF filtering.
+pub async fn filter_page_facts(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<Vec<String>, String> {
+    let (_, _, ranked) = rank_page(page, query, top_k, embedder).await?;
+    Ok(ranked.into_iter().map(|chunk| chunk.text).collect())
+}
+
+/// Adaptive variant: honour an explicit budget instead of a fixed `top_k`.
+pub async fn filter_page_facts_with_budget(
+    page: &ParsedPage,
+    query: &str,
+    budget: AdaptiveBudget,
+    embedder: Arc<dyn ChunkEmbedder>,
+) -> Result<Vec<String>, String> {
+    let (_, _, ranked) = rank_page_with_budget(page, query, budget, embedder).await?;
+    Ok(ranked.into_iter().map(|chunk| chunk.text).collect())
+}
+
+pub fn filter_page_facts_blocking(
+    page: &ParsedPage,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<String>, String> {
+    let page = page.clone();
+    let query = query.to_string();
+    block_on(async move {
+        filter_page_facts(
+            &page,
+            &query,
+            top_k,
+            Arc::new(HashingEmbedder::default()),
+        )
+        .await
+    })?
+}
+
+/// Offline helper: parse noisy HTML with Obscura and return only clean facts.
+pub fn filter_html_facts_blocking(
+    html: &str,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<String>, String> {
+    let page = ParsedPage::from_html("inline://html", html);
+    filter_page_facts_blocking(&page, query, top_k)
+}
+
+/// Sync helper for harness/FFI paths: network fetch + Obscura filter -> facts.
+pub fn fetch_facts_blocking(
+    url: &str,
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<String>, String> {
+    let url = url.to_string();
+    let query = query.to_string();
+    block_on(async move {
+        let mut session = BrowserSession::new()?;
+        let page = session.fetch_page(&url).await?;
+        filter_page_facts(
+            &page,
+            &query,
+            top_k,
+            session.embedder.clone(),
+        )
+        .await
+    })?
+}
+
+/// Adaptive sync helper for the Zero-Text path: network fetch, per-host
+/// profile lookup, budget selection, ranking, then profile update.
+pub fn fetch_facts_adaptive_blocking(
+    url: &str,
+    query: &str,
+) -> Result<AdaptiveFacts, String> {
+    let url = url.to_string();
+    let query = query.to_string();
+    block_on(async move {
+        let mut session = BrowserSession::new()?;
+        let effective_query = effective_query(&query).to_string();
+        let (page, index, item_count) =
+            load_or_build_cached_index(&mut session, &url, &effective_query).await?;
+        let path = profile_cache_path();
+        let host = host_of(&page.final_url);
+        let mut profiles = DomainProfiles::load(&path);
+        let budget = AdaptiveBudget::for_page(
+            page.blocks.len(),
+            page.fetched_bytes,
+            &effective_query,
+            profiles.is_large(&host),
+        );
+        let ranked = rank_index_with_budget(
+            &index,
+            &effective_query,
+            budget,
+            session.embedder.as_ref(),
+        )?;
+        profiles.record(
+            &host,
+            page.fetched_bytes,
+            page.blocks.len(),
+            budget.max_chunks,
+            budget.max_bytes,
+        );
+        let _ = profiles.save(&path);
+        let stats = PageStats::from_page(&page);
+        Ok(AdaptiveFacts {
+            facts: ranked.into_iter().map(|chunk| chunk.text).collect(),
+            budget,
+            stats,
+            item_count,
+        })
+    })?
+}
+
+fn fallback_top_chunks(index: &RagIndex, top_k: usize) -> Vec<RankedChunk> {
+    index
+        .chunks()
+        .iter()
+        .take(top_k)
+        .map(|chunk| RankedChunk {
+            id: chunk.id,
+            text: chunk.text.clone(),
+            fusion_score: 0.0,
+            bm25_score: 0.0,
+            dense_score: 0.0,
+        })
+        .collect()
+}
+
+fn format_results(
+    page: &ParsedPage,
+    item_count: usize,
+    query: &str,
+    ranked: &[RankedChunk],
+    budget: Option<AdaptiveBudget>,
+) -> String {
+    let budget_suffix = budget
+        .map(|b| format!(", budget={}", b.label()))
+        .unwrap_or_default();
+    let mut out = format!(
+        "web_fetch {} ({} bytes, {} text/js blocks, top={}{}) query=\"{}\":\n",
+        page.final_url,
+        page.fetched_bytes,
+        item_count,
+        ranked.len(),
+        budget_suffix,
+        query
+    );
+    for (i, item) in ranked.iter().enumerate() {
+        let snippet: String = item.text.chars().take(700).collect();
+        out.push_str(&format!(
+            "{}. [rrf={:.4} bm25={:.2} dense={:.2}] {}\n",
+            i + 1,
+            item.fusion_score,
+            item.bm25_score,
+            item.dense_score,
+            snippet
+        ));
+    }
+    out
+}
+
+fn block_on<F>(fut: F) -> Result<F::Output, String>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+            } else {
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("failed to build tokio runtime");
+                    rt.block_on(fut)
+                })
+                .join()
+                .map_err(|_| "web_fetch worker thread panicked".to_string())
+            }
+        }
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(rt.block_on(fut))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obscura::dom::parse_html;
+    use crate::obscura::js::extract_embedded_data_from_arena;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn parsed_from_html(url: &str, html: &str) -> ParsedPage {
+        let arena = parse_html(html);
+        let blocks = arena.extract_blocks();
+        let embedded = extract_embedded_data_from_arena(&arena);
+        ParsedPage {
+            final_url: url.to_string(),
+            fetched_bytes: html.len(),
+            truncated: false,
+            blocks,
+            embedded,
+        }
+    }
+
+    #[test]
+    fn adaptive_budget_selects_compact_and_wide() {
+        // Compact: <60 blocks, <150 KB, <4 query terms, host not marked large.
+        let compact = AdaptiveBudget::select(10, 50_000, 2, false, true, None);
+        assert_eq!(compact, AdaptiveBudget::compact());
+        assert_eq!(compact.label(), "5/1500B");
+
+        // Wide: any single trigger flips to 9/3000B.
+        assert_eq!(
+            AdaptiveBudget::select(60, 50_000, 2, false, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(
+            AdaptiveBudget::select(10, 150_000, 2, false, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(
+            AdaptiveBudget::select(10, 50_000, 4, false, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(
+            AdaptiveBudget::select(10, 50_000, 2, true, true, None),
+            AdaptiveBudget::wide()
+        );
+        assert_eq!(AdaptiveBudget::wide().label(), "9/3000B");
+
+        // ZTMCP_ADAPTIVE=0: fixed legacy top-5, no byte cap.
+        let fixed = AdaptiveBudget::select(200, 500_000, 8, true, false, None);
+        assert_eq!(fixed, AdaptiveBudget::fixed_top5());
+        assert_eq!(fixed.max_chunks, 5);
+        assert_eq!(fixed.max_bytes, usize::MAX);
+        assert_eq!(fixed.label(), "5/unbounded");
+
+        // ZTMCP_REP_BUDGET_BYTES override.
+        let capped = AdaptiveBudget::select(10, 50_000, 2, false, true, Some(800));
+        assert_eq!(
+            capped,
+            AdaptiveBudget {
+                max_chunks: 5,
+                max_bytes: 800
+            }
+        );
+    }
+
+    #[test]
+    fn query_terms_count_is_unique_and_lowercased() {
+        assert_eq!(unique_query_terms(""), 0);
+        assert_eq!(unique_query_terms("Rust rust RUST compiler"), 2);
+        assert_eq!(
+            unique_query_terms("ownership stack heap move borrow checker"),
+            6
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_page_removes_noise_and_keeps_relevant_chunk() {
+        let html = r#"
+        <html><head>
+          <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"product":"Solar Powered Sensor","price":99}}}
+          </script>
+          <style>.x { display: none; }</style>
+        </head><body>
+          <nav><a href="/">Home Menu Noise</a></nav>
+          <main>
+            <h1>Solar Powered Sensor Review</h1>
+            <p>This sensor measures sunlight intensity and reports over the network.</p>
+            <div class="advert banner">Buy cheap shoes now!</div>
+            <p>Battery life reaches two years in low power mode.</p>
+          </main>
+          <footer>Copyright notice</footer>
+          <script>window.__INITIAL_STATE__ = {"stock": 7, "warehouse": "Berlin"};</script>
+        </body></html>
+        "#;
+        let page = parsed_from_html("https://example.test/sensor", html);
+        let answer = filter_page(&page, "solar sensor sunlight", 2).await.unwrap();
+        assert!(answer.contains("Solar Powered Sensor"));
+        assert!(answer.contains("sunlight"));
+        assert!(answer.contains("web_fetch https://example.test/sensor"));
+        assert!(!answer.contains("Home Menu Noise"));
+        assert!(!answer.contains("cheap shoes"));
+        assert!(!answer.contains("Copyright"));
+        assert!(!answer.contains("display: none"));
+    }
+
+    #[test]
+    fn suppresses_json_ld_when_text_blocks_exist() {
+        let html = r#"
+        <html><head>
+          <script type="application/ld+json">
+            {"@type":"NewsArticle","headline":"JSON-LD headline","author":"Jane Doe"}
+          </script>
+        </head><body>
+          <article>
+            <h1>Wikimedia hardware costs</h1>
+            <p>Real article body about hardware and AI bot traffic.</p>
+          </article>
+        </body></html>
+        "#;
+        let page = parsed_from_html("https://example.test/article", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("Real article body"));
+        assert!(!joined.contains("JSON-LD headline"));
+        assert!(!joined.contains("@type"));
+        assert!(!joined.contains("NewsArticle"));
+    }
+
+    #[test]
+    fn keeps_json_ld_when_page_has_no_text_blocks() {
+        let html = r#"
+        <html><head>
+          <script type="application/ld+json">
+            {"@type":"NewsArticle","headline":"JSON-LD only headline"}
+          </script>
+        </head><body><div id="root"></div></body></html>
+        "#;
+        let page = parsed_from_html("https://example.test/spa", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("JSON-LD only headline"));
+    }
+
+    #[tokio::test]
+    async fn habr_like_page_keeps_body_and_suppresses_pinia_state() {
+        let html = r#"
+        <html><head>
+          <script>
+            window.__PINIA_STATE__ = {
+              "articlesList": {"1120972": {"leadData": {"textHtml": "<p>54.6 tok/s на Qwen4-35B-A3B</p>"}, "metadata": {"metaDescription": "Лид статьи"}}}
+            };
+          </script>
+        </head><body>
+          <div class="tm-page__main_has-sidebar tm-page__main">
+            <div class="tm-page__wrapper">
+              <article class="tm-article-presenter__content">
+                <div class="article-body" id="post-content-body">
+                  <div class="tm-article-body">
+                    <div class="article-formatted-body article-formatted-body_version-2">
+                      <p>Локальный запуск LLM на AMD RX 6650 XT требует аккуратной настройки памяти, контекста и квантования; ниже приведены параметры стенда, конфигурация Strata Engine и результаты замеров для четырёх MoE-моделей.</p>
+                      <p>FastAPI прокси на порту 8081 ограничивает окно контекста до 13 000 токенов через tiktoken cl100k_base и удаляет поле модели из ответа.</p>
+                      <pre><code>HSA_OVERRIDE_GFX_VERSION=10.3.0 ./strata serve --kv q4_0 --mmap-experts
+/swapfile_strata 32G, vm.swappiness=10, dflash2, 2 006 экспертов в VRAM</code></pre>
+                      <table><tr><th>Модель</th><th>tok/s</th></tr><tr><td>Qwen4-35B-A3B</td><td>54.6</td></tr></table>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        </body></html>
+        "#;
+        let page = parsed_from_html("https://habr.com/ru/articles/1120972/", html);
+        let joined = page.stream_items().join("\n");
+        for fact in [
+            "FastAPI",
+            "tiktoken",
+            "13 000",
+            "dflash2",
+            "2 006",
+            "HSA_OVERRIDE_GFX_VERSION=10.3.0",
+            "swapfile_strata",
+            "54.6",
+        ] {
+            assert!(joined.contains(fact), "missing body fact {fact}: {joined}");
+        }
+        assert!(!joined.contains("__PINIA_STATE__"), "state leaked: {joined}");
+        for tag in ["<p>", "<strong>", "<code>", "<div"] {
+            assert!(!joined.contains(tag), "raw HTML tag {tag} leaked: {joined}");
+        }
+
+        let filtered = filter_page(&page, "FastAPI tiktoken dflash2 swapfile_strata", 5)
+            .await
+            .unwrap();
+        assert!(filtered.contains("FastAPI"));
+        assert!(filtered.contains("dflash2"));
+        assert!(filtered.contains("swapfile_strata"));
+        assert!(!filtered.contains("__PINIA_STATE__"));
+        assert!(!filtered.contains("<p>"));
+        assert!(!filtered.contains("<code>"));
+    }
+
+    #[tokio::test]
+    async fn browser_session_accepts_custom_embedder() {
+        let embedder: Arc<dyn ChunkEmbedder> = Arc::new(HashingEmbedder::new(32));
+        let session = BrowserSession::with_embedder(embedder).unwrap();
+        let page = parsed_from_html(
+            "https://example.test/custom",
+            "<html><body><h1>Custom Embedder</h1><p>Rust sensor pipeline works with injected embedding model.</p></body></html>",
+        );
+        let answer = filter_page_with_embedder(
+            &page,
+            "custom embedder",
+            1,
+            session.embedder.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(answer.contains("Custom Embedder"));
+
+        let second = filter_page_with_embedder(
+            &page,
+            "injected embedding model",
+            1,
+            session.embedder.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(second.contains("injected embedding model"));
+    }
+
+    #[tokio::test]
+    async fn browser_session_fetches_keeps_cookies_and_streams_blocks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&request).to_string();
+                let lower = req.to_ascii_lowercase();
+                assert!(lower.contains("user-agent: mozilla/5.0"));
+                let body = if lower.contains("cookie: sid=abc123") {
+                    "<html><body><h1>Cookie Page</h1><p>Session persisted in RAM.</p></body></html>"
+                } else {
+                    "<html><body><h1>First Page</h1><p>No cookie yet.</p></body></html>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: sid=abc123; Path=/; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{}/page", addr);
+        let mut session = BrowserSession::new().unwrap();
+        let first = session.fetch_page(&url).await.unwrap();
+        assert_eq!(session.cookies().get("sid").map(String::as_str), Some("abc123"));
+        assert!(first.stream_items().join(" ").contains("First Page"));
+
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let stats = session.fetch_and_stream(&url, tx).await.unwrap();
+        // Heading and its paragraph are folded into one block.
+        assert_eq!(stats.blocks, 1);
+        let mut streamed = Vec::new();
+        while let Some(item) = rx.recv().await {
+            streamed.push(item);
+        }
+        assert!(streamed.join(" ").contains("Cookie Page"));
+        assert!(streamed.join(" ").contains("Session persisted in RAM"));
+        assert_eq!(session.history().len(), 2);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn page_cache_is_lru_bounded_and_expires() {
+        let mut cache = PageCache::default();
+        for i in 0..9 {
+            let page = parsed_from_html(&format!("https://example.test/{i}"), "<html><body><p>cache</p></body></html>");
+            cache.put(
+                &format!("https://example.test/{i}"),
+                page,
+                RagIndex::from_chunks(Vec::new()),
+                1,
+            );
+        }
+        assert_eq!(cache.len(), 8);
+        assert!(cache.get("https://example.test/0").is_none(), "oldest entry must be evicted");
+        assert!(cache.get("https://example.test/1").is_some());
+        // Accessing entry 1 refreshed its LRU position; expire it via TTL.
+        if let Some((_, entry)) = cache
+            .entries
+            .iter_mut()
+            .find(|(url, _)| url == "https://example.test/1")
+        {
+            entry.fetched_at = Instant::now() - Duration::from_secs(301);
+        }
+        assert!(cache.get("https://example.test/1").is_none(), "stale entry must expire");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_web_fetch_reuses_ram_page_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_srv = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    break;
+                };
+                requests_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = "<html><body><h1>Alpha Fact</h1><p>Alpha cached page body about sensors and batteries.</p><h2>Beta Fact</h2><p>Beta secondary detail about temperature and pressure.</p></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{}/cached", addr);
+        let url1 = url.clone();
+        let first = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url1, "alpha sensors batteries")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(first.contains("Alpha"));
+        let url2 = url.clone();
+        let second = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url2, "beta temperature pressure")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(second.contains("Beta"));
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second web_fetch for the same URL must not hit the network"
+        );
+        server.await.unwrap();
+    }
+
+    #[cfg(feature = "bge-m3")]
+    #[test]
+    fn browser_session_uses_bge_m3_when_weights_available() {
+        let session = BrowserSession::new().unwrap();
+        let dir = crate::rag::bge_m3::resolve_model_dir();
+        if crate::rag::bge_m3::model_files_available(&dir) {
+            assert_eq!(
+                session.embedder.model_id(),
+                crate::rag::bge_m3::BGE_M3_MODEL_ID
+            );
+            assert_eq!(session.embedder.dimensions(), 1024);
+            // Construction must stay lazy: no ONNX session until embedding.
+            let embedder = crate::rag::bge_m3::BgeM3Embedder::new(&dir);
+            assert!(!embedder.is_initialized());
+        } else {
+            assert_eq!(session.embedder.model_id(), "hashing-fallback-v1");
+        }
+    }
+}

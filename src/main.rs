@@ -1,15 +1,11 @@
-mod guard;
-mod protocol;
-mod tools;
-mod worker;
+use ztmcp::guard::LoopGuard;
+use ztmcp::protocol::{build_bios_prompt, format_reply, parse_model_output, ModelAction};
+use ztmcp::tools::execute_command;
+use ztmcp::worker::TaskManager;
 
-use guard::LoopGuard;
-use protocol::{build_bios_prompt, format_reply, parse_model_output, ModelAction};
 use serde_json::{json, Value};
 use std::env;
 use std::io::{self, BufRead, Write};
-use tools::execute_command;
-use worker::TaskManager;
 
 #[tokio::main]
 async fn main() {

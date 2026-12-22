@@ -1,64 +1,359 @@
-# ztMCP — Token-Efficient Model Context Protocol
+# ztMCP — MCP Context Firewall & Zero-Text Agent Runtime
 
-> **Status: Early Experimental PoC & Architecture RFC (`v0.1.0`)**  
-> This repository presents a working Tier 1 Rust prototype and the full Tier 2 (Zero-Text / Token-Level) technical specification. Core daemon features and engine hooks are actively evolving — feedback, benchmarks, and PRs are welcome!
+> **Status: v0.2.x (Obscura + hybrid search) / v0.3.0 (Zero-Text bridge) — Rust, MIT**
+>
+> A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
+**ztMCP treats context as a managed resource, not a dump target.** It is built for two regimes:
 
-**75–97% token reduction for LLM agents & a Zero-Text (`u32` token-level) native bridge for local inference engines.**
+- **13k–32k windows**, where every wasted token directly reduces accuracy and the model is one noisy tool response away from losing the actual task;
+- **1M+ windows**, where context is no longer scarce, but prefill cost, attention dilution and stale tool output still dominate latency and answer quality.
 
-Standard Model Context Protocol (MCP) dumps thousands of tokens of verbose JSON Schemas into the prompt on every turn and pollutes the context window with raw tool dumps. **ztMCP** replaces static JSON bloat with compact Rust-like signatures, lazy domain loading, built-in loop/overflow guards, and a roadmap to direct token-level IPC.
+MCP standardizes *how tools are described*. ztMCP adds the missing runtime layer: **which context is allowed in, how tools are executed, how large their output may become, and how the engine state is restored when a tool call changes the conversation.**
 
----
+## What It Is — and What It Is Not
 
-## Why ztMCP?
+| ztMCP is | ztMCP is not |
+| :--- | :--- |
+| An MCP context firewall and agent runtime | An inference engine or a model |
+| A compact tool protocol with one `tmcp_exec` entry point | A replacement for MCP itself |
+| An in-RAM retrieval/compression layer for web, code and external MCP servers | A vector database or a general RAG framework |
+| A zero-text bridge for engines with token-level hooks and checkpoint/rollback | A universal KV-cache implementation for every engine |
+| A measured reference harness for small-context local agents | A claim to beat cloud-scale coding or web-extraction products on their own turf |
 
-| Metric | Standard MCP (JSON Schema) | ztMCP Tier 1 (Signature Wire) | ztMCP Tier 2 (Zero-Text / Native) |
-| :--- | :---: | :---: | :---: |
-| **Static Prompt Overhead** | 3,000 – 15,000+ tokens | **~260 tokens** (-90%) | **~40 tokens** (4 category spoilers) |
-| **Wire Format** | Verbose JSON objects | `<CMD>fn { arg: val }</CMD>` | Raw `u32` token IDs + `rkyv` shm |
-| **Large Output Handling** | Dumps raw text into context | **Auto-spill >2 KB to disk** + preview | In-RAM SIMD + BM25 RRF filtering |
-| **Context Pollution** | Permanent KV-cache bloat | Lazy `load_cat` / `load_skill` | **KV-cache & DeltaNet state rollback** |
-| **Compatibility** | MCP clients only | **Any LLM API + MCP `stdio` bridge** | Local C++/Rust engines (Basalt / Strata) |
-
----
-
-## Core Features (v0.1.0 MVP)
-
-- **Dual-Mode Single Binary:**
-  - **Autonomous CLI Agent (`tmcp "task"`):** Connects directly to Ollama or any OpenAI-compatible endpoint (`TMCP_API_URL`, `TMCP_MODEL`, `TMCP_API_KEY`).
-  - **Universal MCP Bridge (`tmcp --mcp-server`):** Exposes a single lightweight `tmcp_exec` tool over standard MCP `stdio` transport for Cursor, Claude Desktop, and VS Code.
-- **4-Layer `LoopGuard`:** Blocks exact duplicate calls, `A -> B -> A -> B` oscillations, and trips a circuit breaker after 3 consecutive errors.
-- **`>2 KB` Context Overflow Guard:** Automatically spills large command outputs into `.tmcp_tmp/` and returns a concise head/tail preview so the agent never blows its context window.
-- **Async Background Workers (`tokio`):** Non-blocking execution via `spawn_task` and `task_status`.
+The design goal is **graceful degradation**: pure-Rust BM25 works without model weights; `web_fetch` works without an engine bridge; full token-level rollback is enabled only when the engine supports it.
 
 ---
 
-## Quick Start
+## Four Roles in One Binary
+
+### 1. Compact Wire & Core BIOS (~570 tokens)
+
+- `<CMD>` / `<REP>` / `<DONE>` wire format with a compact, self-contained Core BIOS.
+- A single MCP tool, `tmcp_exec`, instead of 10k+ tokens of verbose JSON Schemas.
+- Dual mode from the same binary:
+  - autonomous CLI agent (`ztmcp "task"`);
+  - universal MCP stdio bridge (`ztmcp --mcp-server`) for OpenCode, Cursor, Claude Desktop and VS Code.
+- Lazy domain loading (`load_cat`) for `web`, `fs`, `db`, `git`, `sys`, `net`, `mcp`.
+- The BIOS teaches the model to start repository work with `code_outline`, use targeted `code_search`, and stop searching once enough facts are present.
+
+### 2. Context Firewall & Guards
+
+- **4-layer `LoopGuard`:** exact duplicate detection, semantic/prefix repetition blocking, `A -> B -> A -> B` oscillation detection, and a circuit breaker after 3 consecutive tool errors. The breaker blocks one turn and then resets, so a malformed-argument streak cannot latch the session permanently.
+- **`>3.6 KB` spill guard:** oversized tool output is written to `.tmcp_tmp/<uuid>.out`; the model receives a short head/tail preview plus an **absolute path**.
+- **Bounded `read_file`:** responses are capped at roughly 3 KB and end with `[read_file truncated at line N; continue with start_line: N+1]`, preventing recursive spill when the model reads a spill file.
+- **Adaptive reply budget:** compact pages use `5` chunks / `1500 B`; heavy pages, large domains or multi-aspect queries use `9` chunks / `3000 B`.
+- **Per-host domain profile:** the chosen mode is cached in `.tmcp_tmp/domain_profiles.json` and shown in the `web_fetch_zt` header as `budget=9/3000B`.
+- **Argument tolerance:** the compact parser accepts quoted and unquoted scalar fields, so small syntax slips do not fail an otherwise valid tool call.
+
+### 3. In-RAM Search & Compression Engines
+
+#### `[WEB]` — Obscura
+
+- Pure-Rust DOM arena and text extractor: removes `script`, `style`, `nav`, `footer`, `svg` and ad-like blocks while preserving headings, links and lists.
+- Embedded JS/JSON state extraction (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const` state) without a browser or V8.
+- Adaptive `BAAI/bge-m3` cascade: CPU INT8 ONNX, 1024-dim CLS + L2 normalization, **0 MB VRAM**.
+- `dense_candidate_cap` keeps semantic ranking affordable on large pages:
+  - `total_chunks <= 32`: embed all chunks;
+  - `total_chunks > 32`: `cap = (32 + total_chunks / 10).clamp(40, 96)`; the first 8 chunks are always preserved, the remaining slots go to the best BM25 chunks with a light positional bonus.
+- In-RAM LRU cache: 8 URLs, 300-second TTL, storing both parsed pages and computed embeddings.
+
+#### `[FS]` — repository outline and hybrid code search
+
+- `code_outline { path, depth }`: compact symbol/line skeleton with function bodies omitted. Large trees and busy directories (>16 entries) are folded even when `depth` is explicit.
+- `code_search { path, query }`: hybrid retrieval with:
+  - a cached compact `Bm25Index` (`u32` term IDs + postings lists);
+  - identifier splitting for `camelCase` and `snake_case` (`LoopGuard` → `loop guard`, `PageCache` → `page cache`);
+  - semantic reranking with the shared lazy `BAAI/bge-m3` embedder;
+  - `rrf_fuse` over BM25 and dense cosine scores with a `1.35x` definition boost.
+- Per-path `FragmentCacheEntry` (LRU of 4 paths, validated by file count/bytes/mtime) stores fragments, the BM25 index and embeddings, so repeated searches do not rebuild the corpus or re-embed unchanged fragments.
+- Without the `bge-m3` feature or model weights, the path remains pure-Rust BM25 with no external dependencies.
+
+#### `[MCP]` — external server multiplexer
+
+- Lazy stdio multiplexer for external MCP servers: `initialize` + `notifications/initialized` + `tools/list`, process/tool caching and respawn after failure.
+- JSON Schemas are compressed into one-line signatures such as `- search_files { path: string, pattern: string } — Search files`.
+- Large responses are filtered in RAM with BM25 (chunks of ~600 characters, top-5, capped at 2800 B) instead of being dumped into the context window.
+
+### 4. Tier 2 Zero-Text Bridge (`v0.3.0`)
+
+- Pure-Rust lock-free MPMC `SharedRingBuffer` of raw `u32` tokens: atomic `head`/`tail`, per-cell sequence numbers, cache-line padding, no `unsafe` and no heavy dependencies.
+- C ABI: `libztmcp.so` plus [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h), ABI version 1.
+- `ValidatedTokenSlice` checks token IDs against the engine vocabulary and batch limits before they cross the FFI boundary.
+- Control tokens `<|tool_open|>`, `<|tool_exec|>`, `<|tool_close|>` are intercepted **before detokenization**, so raw tool markers never leak into user-visible text.
+- The bridge emits `RollbackAndPrefill` with a restored `Gated DeltaNet` state snapshot and real fact token IDs.
+- Verified live on **Strata Engine**: exact `RESUME=51` rollback across 36 Gated DeltaNet layers and the `q4_0` KV cache.
+
+The bridge is intentionally capability-based: engines with checkpoint/restore get native rollback; engines with only prefix caching can use prefix replay; plain OpenAI-compatible endpoints fall back to full prefill or the non-zero-text path.
+
+---
+
+## Live Hardware Benchmarks (`Qwen4-35B-A3B` on `AMD RX 6650 XT 8 GB`)
+
+These are real end-to-end runs, not microbenchmarks. The model was served by Strata Engine in a 16k-context profile (`--kv q4_0`, MTP) on an AMD RX 6650 XT 8 GB. The host was an i5-12400F with 31 GiB RAM; BGE-M3 ran on CPU INT8. The small-window tests used a 13k proxy cap. Both arms ran in fresh OpenCode v2.6.6 sessions with the same user prompt.
+
+> These are single-host, single-run measurements. They demonstrate behavior on one local setup, not a general leaderboard.
+
+### 1. 1.13 MB Wikipedia Stress Test (Russian synonym query, 801 chunks, 13k proxy window)
+
+The task required four specific numeric facts from a large Russian Wikipedia article, using synonyms rather than exact section titles.
+
+| Metric | Native OpenCode | ztMCP + Obscura + BAAI/bge-m3 |
+| :--- | ---: | ---: |
+| Wall time | 68.96–133.59 s | **32.06 s** |
+| Prompt tokens | 46,968–50,269 | **5,001** |
+| Peak context | 9,661 (first run) | **2,640** |
+| 13k-window truncations | 7–9 | **0** |
+| Correct facts | **0/4** (prompt lost) | **4/4** |
+
+**Result:** **4.2× faster** than the 133.59 s native run and **10× fewer prompt tokens** than the 50,269-token native run, with zero truncations. The native arm lost the prompt inside the oversized context; the ztMCP arm returned all four facts.
+
+### 2. Technical Article Extraction (Digital Trends GPU specs)
+
+| Metric | Native OpenCode | ztMCP |
+| :--- | ---: | ---: |
+| Wall time | 25.47 s | **15.82 s** |
+| Prompt tokens | 14,727 | **2,706** |
+| Peak context | 13,172 | **1,388** |
+| 13k-window truncations | 0 | **0** |
+| Answer quality | correct | correct |
+
+**Result:** **38% faster**, **9.5× smaller peak context** and **5.4× fewer prompt tokens** on the same extraction task.
+
+### 3. Large Repository Analysis (`strata-src`, 8,456 text files, 3 semantic topics in Russian)
+
+The prompt asked for three topics without naming files: `ConversationCheckpoint`/KV rollback, DFlash2 speculative decoding for Qwen3.8-Flash-Next, and the `GEN`/`RESUME` wire protocol in `strata --serve`.
+
+| Metric | Native OpenCode | ztMCP + `[FS]` + BAAI/bge-m3 |
+| :--- | ---: | ---: |
+| Wall time | 352.19 s | **165.87 s** |
+| Steps | 16 | **7** |
+| Tool calls | 28 | **12** |
+| Prompt tokens | 126,713 | **45,328** |
+| Completion tokens | 7,744 | **2,136** |
+| `code_outline` cost | — | **2.2 KB in ~0.9 s** |
+
+**Result:** **2.1× faster**, **2.8× fewer prompt tokens**, **3.6× fewer completion tokens**, **2.3× fewer steps** and **2.3× fewer tool calls**. Both arms completed successfully (`rc=0`); ztMCP produced the more compact answer, while the native arm included more numeric detail on DFlash2.
+
+### 4. Tier 2 Live Zero-Text Rollback (Strata Engine + Qwen4-35B-A3B)
+
+| Check | Result |
+| :--- | :--- |
+| Rollback target | exact `RESUME=51` == `pos_start` |
+| State restored | 36 Gated DeltaNet layers + `q4_0` KV cache |
+| Tool-token leakage | **0** leaked `<|tool_*|>` markers |
+| Steady generation | **40.9 tok/s** with MTP |
+| Live tool round-trip | 1.33 s / 22 generated tokens |
+| Engine | Strata Engine, AMD RX 6650 XT 8 GB |
+
+**Result:** the engine reused the pinned prefix after rollback, injected real fact token IDs, and generated the final answer without re-prefilling the tool interaction.
+
+### Benchmark Artifacts and Methodology
+
+- Native arm: OpenCode built-in `webfetch`, `read`, `grep`, `glob` and `shell`.
+- ztMCP arm: only `ztmcp_tmcp_exec` (the MCP bridge), with the same model and prompt.
+- Context truncations were counted at the 13k proxy boundary.
+- Token counts are request usage totals reported by the serving stack; peak context is the maximum observed prompt size.
+- The benchmark harness lives outside the public crate; the tables above record the measured runs and the exact hardware/profile.
+
+---
+
+## Build and Feature Matrix
+
+`ztmcp` is the binary; `ztmcp` is also the cdylib (`libztmcp.so`). Features are independent unless noted.
+
+| Profile | Test | Release build | Enables |
+| :--- | :--- | :--- | :--- |
+| Default / Tier 1 | `cargo test` | `cargo build --release` | Wire protocol, BIOS, guards, tools, MCP multiplexer, `[FS]` BM25 |
+| Obscura web RAG | `cargo test --features web-rag` | `cargo build --release --features web-rag` | Embedded DOM/JS extraction, chunker, BM25/RRF, RAM page cache |
+| Semantic web | `cargo test --features "web-rag bge-m3"` | `cargo build --release --features "web-rag bge-m3"` | CPU INT8 `BAAI/bge-m3`, adaptive dense cascade |
+| Zero-Text | `cargo test --features zero-text` | `cargo build --release --features zero-text` | `SharedRingBuffer`, C ABI, token validation, rollback hook |
+| Full stack | `cargo test --features "web-rag zero-text bge-m3"` | `cargo build --release --features "web-rag zero-text bge-m3"` | Web + FS hybrid search + zero-text bridge |
+| Smoke suite | — | `./scripts/bench_sim.sh` | 4 test profiles, release build, MCP JSON-RPC smoke |
+
+The `bge-m3` feature implies `web-rag`. The smoke script does **not** download model weights; it covers default, `web-rag`, `zero-text`, and `web-rag + zero-text`.
+
+Current validation counts on the development tree:
+
+| Command | Result |
+| :--- | ---: |
+| `cargo test` | 22 passed |
+| `cargo test --features "web-rag zero-text"` | 83 passed |
+| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 87 passed (x86_64, weights present) |
+
+### Quick Start
 
 ```bash
-# Build release binary
+# Default Tier 1: no external model weights required.
+cargo test
 cargo build --release
+./target/release/ztmcp --mcp-server
 
-# 1. Run as an autonomous agent with local Ollama
-TMCP_MODEL="qwen2.5-coder:7b" ./target/release/tmcp "Inspect src/ and summarize the architecture"
+# Autonomous CLI mode against any OpenAI-compatible endpoint.
+TMCP_MODEL="qwen2.5-coder:7b" \
+  ./target/release/ztmcp "Inspect src/ and summarize the architecture"
 
-# 2. Run as a lightweight stdio bridge for Cursor / Claude Desktop
-./target/release/tmcp --mcp-server
+# Obscura web extraction and BM25/RRF.
+cargo test --features web-rag
+cargo build --release --features web-rag
+
+# Semantic web and code search (BGE-M3 CPU INT8).
+# Weights: ~/.cache/ztmcp/models/bge-m3/{model_quantized.onnx,tokenizer.json}
+cargo test --features "web-rag bge-m3"
+cargo build --release --features "web-rag bge-m3"
+
+# Token-level bridge.
+cargo test --features zero-text
+cargo build --release --features zero-text
+
+# Full stack.
+cargo test --features "web-rag zero-text bge-m3"
+cargo build --release --features "web-rag zero-text bge-m3"
+./target/release/ztmcp --mcp-server
 ```
 
+BGE-M3 weights are optional. If they are absent, the embedder falls back to the 1024-dimensional `HashingEmbedder`; `ZTMCP_BGE_M3_REQUIRE=1` turns a missing model into an error instead of a fallback.
+
+### MCP Bridge
+
+`ztmcp --mcp-server` exposes one tool:
+
+```text
+tmcp_exec { cmd: "code_outline { path: \"/repo\", depth: 1 }" }
+tmcp_exec { cmd: "code_search { path: \"/repo\", query: \"checkpoint rollback KV state\" }" }
+tmcp_exec { cmd: "web_fetch { url: \"https://example.com/article\", query: \"your topic keywords\" }" }
+tmcp_exec { cmd: "read_file { path: \"/repo/src/lib.rs\", start_line: 1, end_line: 80 }" }
+```
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "ztmcp": {
+      "command": "/path/to/ztmcp",
+      "args": ["--mcp-server"]
+    }
+  }
+}
+```
+
+### External MCP Servers
+
+Point ztMCP at a JSON config (`ZTMCP_MCP_CONFIG`, default `.tmcp_tmp/mcp_servers.json`) using either `mcpServers` or OpenCode's `mcp` root key:
+
+```json
+{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."],"env":{}}}}
+```
+
+External servers spawn lazily on first use:
+
+```text
+load_cat { cat: "mcp" }
+load_cat { cat: "mcp:filesystem" }
+mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", pattern: "*.rs" }, filter: "guard output" }
+```
+
+### Environment Variables
+
+| Variable | Effect |
+| :--- | :--- |
+| `TMCP_API_URL` | OpenAI-compatible endpoint for CLI mode (default `http://localhost:11434/v1/chat/completions`) |
+| `TMCP_MODEL` | Model name for CLI mode |
+| `TMCP_API_KEY` | Bearer token for CLI mode |
+| `ZTMCP_BGE_M3_DIR` | BGE-M3 model directory (default `~/.cache/ztmcp/models/bge-m3`) |
+| `ZTMCP_BGE_M3_DOWNLOAD=1` | Allow automatic model download |
+| `ZTMCP_BGE_M3_REQUIRE=1` | Fail instead of falling back when weights are missing |
+| `ZTMCP_BGE_M3_MAX_LEN` | BGE-M3 maximum sequence length (default 512) |
+| `ZTMCP_BGE_M3_THREADS` | ONNX intra-op thread count |
+| `ZTMCP_MAX_BODY_BYTES` | Maximum fetched HTML body size (default 12 MiB) |
+| `ZTMCP_ADAPTIVE=0` | Fixed legacy `top=5` reply budget, no byte cap |
+| `ZTMCP_REP_BUDGET_BYTES` | Override the adaptive byte cap |
+| `ZTMCP_PROFILE_PATH` | Alternate domain-profile cache path |
+| `ZTMCP_MCP_CONFIG` | External MCP server config path |
+
+### Zero-Text C ABI
+
+The `zero-text` feature builds `libztmcp.so` and the C header:
+
+```c
+#include "include/ztmcp_zero_text.h"
+
+uint32_t abi = ztmcp_zero_text_abi_version(); /* 1 */
+zt_zero_text_harness_t *h = ztmcp_zero_text_harness_new();
+/* set engine position, Gated DeltaNet state and vocabulary size */
+ztmcp_zero_text_harness_set_engine_state(h, pos, state_ptr, state_len);
+ztmcp_zero_text_harness_set_vocab_size(h, vocab_size);
+```
+
+The sampler side sends a `zt_verified_token_batch_t`; the harness validates token IDs with `ValidatedTokenSlice`, decodes `<|tool_exec|>` commands, runs the tool, and invokes a `RollbackAndPrefill` callback with fact token IDs. See [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h) for the complete ABI.
+
 ---
 
-## Architecture & Roadmap
+## Architecture
 
-- **[SPEC.md](SPEC.md)** — Full technical specification covering Tier 1 (Signature Wire & Rust Daemon) and Tier 2 (Zero-Text `u32` Ring-Buffer, KV-Cache & Gated DeltaNet State-Snapshot Rollback, and Zero-Copy `Obscura` DOM/RAG streaming).
-- **[PLAN.md](PLAN.md)** — Modular crate layout and phased execution plan.
-- **[TASKS.md](TASKS.md)** — Open milestones and contributor checklist (`v0.1.0` -> `v0.3.0`).
+```text
+┌─────────────────────────────────────────────────────────────────────┐
+│ Host: OpenCode / Cursor / Claude Desktop / CLI agent                │
+└───────────────────────────────┬─────────────────────────────────────┘
+                                │ MCP stdio or CLI loop
+┌───────────────────────────────▼─────────────────────────────────────┐
+│ ztMCP                                                               │
+│  ┌─────────────────┐  ┌──────────────────┐  ┌────────────────────┐  │
+│  │ Compact wire    │  │ Context firewall │  │ Tool runtime       │  │
+│  │ BIOS + tmcp_exec│  │ guards + budgets │  │ web/fs/mcp/shell   │  │
+│  └─────────────────┘  └──────────────────┘  └────────────────────┘  │
+│  ┌─────────────────┐  ┌──────────────────┐  ┌────────────────────┐  │
+│  │ Obscura + RAG   │  │ [FS] BM25/dense  │  │ MCP multiplexer    │  │
+│  └─────────────────┘  └──────────────────┘  └────────────────────┘  │
+│  ┌───────────────────────────────────────────────────────────────┐  │
+│  │ Tier 2: u32 ring buffer, C ABI, token validation, rollback    │  │
+│  └───────────────────────────────────────────────────────────────┘  │
+└───────────────────────────────┬─────────────────────────────────────┘
+                                │ engine adapter
+┌───────────────────────────────▼─────────────────────────────────────┐
+│ Strata Engine / llama.cpp / OpenAI-compatible endpoint              │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+Key modules:
+
+| Module | Responsibility |
+| :--- | :--- |
+| [`src/protocol.rs`](src/protocol.rs) | Core BIOS, wire format, compact signatures |
+| [`src/guard.rs`](src/guard.rs) | `LoopGuard`, spill handling, bounded output helpers |
+| [`src/tools/mod.rs`](src/tools/mod.rs) | Tool dispatch, argument parsing, `read_file`, `code_search`, `code_outline` |
+| [`src/worker.rs`](src/worker.rs) | Async task manager |
+| [`src/obscura/`](src/obscura/) | HTTP, DOM arena, embedded JS/JSON extraction, browser session |
+| [`src/rag/`](src/rag/) | Chunker, BM25, RRF, adaptive dense cascade, BGE-M3 embedder |
+| [`src/fs_rag/`](src/fs_rag/) | Repository outline, cached BM25 index, hybrid code search |
+| [`src/mcp_mux/`](src/mcp_mux/) | Lazy external MCP server multiplexer |
+| [`src/zero_text/`](src/zero_text/) | Ring buffer, harness, token validation, C ABI |
+| [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h) | Public C ABI |
 
 ---
+
+## Design Principles
+
+1. **Context is a budget.** Every layer has a byte/token limit and a continuation path; no tool may silently flood the window.
+2. **Tools execute out of band.** The model requests an action; ztMCP executes it, filters the result in RAM, and returns a compact `<REP>`.
+3. **Graceful degradation.** BM25 without weights, prefix replay without checkpoints, and a plain MCP bridge without any engine integration all remain usable.
+4. **No hidden dependencies.** The default build is pure Rust. `web-rag` adds only the embedded browser/RAG core; `bge-m3` adds the optional ONNX embedder.
+5. **Measure the agent, not just the model.** The benchmarks above compare complete sessions: wall time, steps, tool calls, prompt/completion tokens, peak context, truncations and answer accuracy.
+
+---
+
+## Documentation
+
+- [`SPEC.md`](SPEC.md) — wire protocol, guards, Obscura/RAG, `[FS]`, zero-text ABI and rollback semantics.
+- [`PLAN.md`](PLAN.md) — modular crate layout and phased execution plan.
+- [`TASKS.md`](TASKS.md) — milestone checklist and open items.
+- [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h) — C ABI for sampler/engine integration.
+- [`scripts/bench_sim.sh`](scripts/bench_sim.sh) — local test/build/MCP smoke suite.
 
 ## Contributing
 
-Contributions are welcome! Check **[TASKS.md](TASKS.md)** for open items across Tier 1 polish, `Obscura` embedded RAG (`v0.2.0`), and C++ FFI / shared-memory bindings (`v0.3.0`).
+Contributions are welcome. Open an issue for protocol changes, guard behavior, retrieval quality, or engine adapters. Please keep the default build lean and include tests for any new tool path or context limit.
 
 ## License
 

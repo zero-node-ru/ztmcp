@@ -14,7 +14,7 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 3. **Text-Layer Bottleneck in Local Inference:** In local LLM engines, forcing the model to generate UTF-8 text/JSON for internal tool calls, detokenizing it, parsing JSON, and re-tokenizing results wastes compute and pollutes the KV-cache with intermediate noise.
 
 **ztMCP** solves this through a **Two-Tier Architecture**:
-- **Tier 1 (Universal Wire Protocol & Rust Daemon):** A drop-in, ultra-compact Rust-signature & XML-tag protocol that reduces static prompt overhead by **75–90%** (~260 tokens) and works immediately with any cloud LLM (Claude, GPT, Gemini) or local runner (Ollama, vLLM, llama.cpp), as well as standard IDEs (Cursor, VS Code, Claude Desktop) via a single `--mcp-server` bridge.
+- **Tier 1 (Universal Wire Protocol & Rust Daemon):** A drop-in, ultra-compact Rust-signature & XML-tag protocol that reduces static prompt overhead by **75–90%** (a clear self-contained Core BIOS of ~600 tokens instead of thousands of JSON-schema tokens) and works immediately with any cloud LLM (Claude, GPT, Gemini) or local runner (Ollama, vLLM, llama.cpp), as well as standard IDEs (Cursor, VS Code, Claude Desktop) via a single `--mcp-server` bridge.
 - **Tier 2 (Native Zero-Text / Token-Level Engine):** A direct C++/Rust FFI/IPC integration into local inference engines (such as **Basalt / Strata**) using raw `u32` token IDs, Zero-Copy shared memory (`rkyv`), **KV-Cache & Recurrent State-Snapshot Rollback**, and a streaming headless browser/RAG pipeline (**Obscura**).
 
 ---
@@ -22,9 +22,11 @@ Standard Model Context Protocol (MCP) and traditional Function Calling suffer fr
 ## 2. Tier 1 Specification: Compact Signature Wire & Rust Daemon
 
 ### 2.1. Prompt Footprint ("BIOS + Lazy Loading")
-Instead of dumping all tool schemas upfront, the system prompt contains only a minimal **Core BIOS (~260 tokens)** listing compact Rust-like enum signatures and two discovery primitives:
-- `load_cat { cat: String }` — dynamically injects compact signatures for a specific domain (`db`, `web`, `git`, `sys`, `net`).
+Instead of dumping all tool schemas upfront, the system prompt contains a clear, self-contained **Core BIOS (~600 tokens)** that explains the key commands (`web_fetch`, `code_outline`, `code_search`, `read_file`, `edit_file`, `run_cmd`, `spawn_task`, `task_status`, `load_cat`, `mcp_call`, `load_skill`), explains that `web_fetch` returns already filtered DOM/JS facts, and instructs the model to finish in `<DONE>...</DONE>` as soon as facts are available (with at most one refined follow-up `web_fetch` for a huge page). It also lists the discovery primitives:
+- `load_cat { cat: String }` — dynamically injects compact signatures for a specific domain (`db`, `web`, `git`, `sys`, `net`, `fs`, `mcp`, or `mcp:<server>` for an external stdio MCP server configured in `ZTMCP_MCP_CONFIG` / `.tmcp_tmp/mcp_servers.json`).
 - `load_skill { name: String }` — loads high-level multi-step playbooks/workflows on demand.
+
+For repository inspection the Core BIOS tells the model to start with `code_outline` (instead of `find`/`ls` in `run_cmd`; busy directories are folded even at explicit depth) and to use `code_search` before `grep`, which caches a compact `Bm25Index` per path inside `FragmentCacheEntry`, indexes both raw code and split identifier words (`camelCase`/`snake_case`), and under `bge-m3` with weights reranks up to `dense_candidate_cap` (8 top BM25 hits, or the first 32 fragments when BM25 is empty, 2 KB max per fragment) with `BAAI/bge-m3` + `rrf_fuse` (cached fragment embeddings, definition boost preserved) for Russian/English semantic queries.
 
 ### 2.2. Wire Format (Tag-Based Stream Framing)
 The model emits concise XML-like control blocks instead of JSON objects:
@@ -44,8 +46,8 @@ The model emits concise XML-like control blocks instead of JSON objects:
   1. Exact duplicate call detection (`hash(cmd + args)`).
   2. Semantic/prefix repetition blocking.
   3. Sliding-window oscillation detection (`A -> B -> A -> B`).
-  4. Hard circuit breaker on consecutive identical tool failures.
-- **Context Overflow Protection (`> 2 KB` Guard):** Any tool output exceeding 2048 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + file path so the model can inspect slices via `read_file` without blowing up the context window.
+  4. Hard circuit breaker on consecutive tool failures (blocks one turn, then resets so the session can recover).
+- **Context Overflow Protection (`> 3.6 KB` Guard):** Any tool output exceeding 3600 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + absolute path so the model can inspect slices via `read_file` without blowing up the context window. `read_file` caps its own response (~3 KB) and appends a `continue with start_line:` hint instead of recursively spilling; the argument parser accepts quoted and unquoted scalar fields.
 - **Async Background Task Queue (`tokio`):** Long-running commands (`cargo build`, test suites, crawlers) run asynchronously via `spawn_task` and are polled via `task_status` without blocking the agent loop.
 - **Safe Data Operations:** Dedicated primitives like `pg_dump` stream database exports directly to disk rather than dumping megabytes of SQL into LLM context.
 
@@ -76,14 +78,15 @@ To prevent intermediate tool schemas, raw search queries, and rejected noise fro
 - **Lean Library Integration:** Strips out `obscura-cli` and `obscura-cdp`, linking directly to core Rust crates (`browser`, `dom`, `net`, `js`).
 - **Zero-Copy Pipeline (`tokio::sync::mpsc`):**
   1. **DOM Arena Traversal:** Extracts clean text nodes directly from the DOM arena without intermediate string allocations.
-  2. **Micro-Batched Embedding:** Streams chunks into a lazy-loaded ONNX/Candle embedder (`bge-m3`).
-  3. **Hybrid Scoring (SIMD + BM25 RRF):** Ranks chunks via SIMD dot-product similarity fused with BM25 Reciprocal Rank Fusion, discarding irrelevant web noise in RAM before any tokens reach the LLM.
+  2. **Adaptive Micro-Batched Embedding:** Streams chunks into a lazy-loaded ONNX embedder (`bge-m3`), but embeds only a floating candidate budget (`<=32` all; otherwise `(32 + total/10).clamp(40, 96)` with the first 8 lead/infobox chunks always kept and the rest chosen by BM25 plus a positional bonus). Non-candidates remain in RRF via BM25.
+  3. **Hybrid Scoring (SIMD + BM25 RRF):** Ranks chunks via dot-product similarity fused with BM25 Reciprocal Rank Fusion, discarding irrelevant web noise in RAM before any tokens reach the LLM.
+  4. **In-RAM Page Cache:** An 8-entry LRU (`OnceLock<Mutex<...>>`, TTL 300 s) stores parsed pages and computed chunk embeddings so a refined `web_fetch` for the same URL does not re-download or re-embed the page.
 
 ---
 
 ## 4. Target Repository & Release Roadmap
 
-- **v0.1.0 (Current Milestone — Tier 1 MVP):** Single-binary Rust daemon (`tmcp`) supporting autonomous CLI mode, `--mcp-server` stdio bridge, `LoopGuard`, `>2KB` spill-to-disk protection, and async task queue.
+- **v0.1.0 (Current Milestone — Tier 1 MVP):** Single-binary Rust daemon (`tmcp`) supporting autonomous CLI mode, `--mcp-server` stdio bridge, `LoopGuard`, `>3.6KB` spill-to-disk protection, and async task queue.
 - **v0.2.0 (Obscura Embedded):** Direct Rust crate integration for Zero-Copy web extraction and local SIMD/BM25 filtering.
 - **v0.3.0 (Tier 2 Native Bridge):** Shared-memory `u32` token ring-buffer and C++ FFI hooks for Basalt / Strata with KV-cache & DeltaNet state rollback.
 
