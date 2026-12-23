@@ -3,12 +3,32 @@ use crate::worker::TaskManager;
 use std::fs;
 use std::process::Command;
 
+fn read_only_enabled() -> bool {
+    std::env::var("ZTMCP_READ_ONLY")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, String> {
     let trimmed = raw_cmd.trim();
     let (name, args_str) = match trimmed.find('{') {
         Some(idx) => (trimmed[..idx].trim(), trimmed[idx..].trim()),
         None => (trimmed, "{}"),
     };
+
+    if read_only_enabled()
+        && matches!(
+            name,
+            "edit_file" | "run_cmd" | "spawn_task" | "pg_dump" | "mcp_call"
+        )
+    {
+        return Err("PermissionDenied: ztmcp is running in read-only mode".to_string());
+    }
 
     let output = match name {
         "read_file" => {
@@ -415,4 +435,43 @@ mod tests {
         );
         assert_eq!(extract_field("{depth: 2}", "depth").as_deref(), Some("2"));
     }
+    #[test]
+    fn read_only_blocks_mutating_commands() {
+        if std::env::var("ZTMCP_RO_CHILD").ok().as_deref() == Some("1") {
+            let workers = TaskManager::default();
+            let expected = "PermissionDenied: ztmcp is running in read-only mode";
+            for cmd in [
+                r#"edit_file { path: "/tmp/x", target: "a", replacement: "b" }"#,
+                r#"run_cmd { cmd: "echo should-not-run" }"#,
+                r#"spawn_task { cmd: "echo should-not-spawn" }"#,
+                r#"pg_dump { url: "postgres://x", out_file: "/tmp/x" }"#,
+                r#"mcp_call { server: "x", tool: "y", args: {} }"#,
+            ] {
+                let err = execute_command(cmd, &workers)
+                    .expect_err("mutating command must be blocked in read-only mode");
+                assert_eq!(err, expected, "cmd={cmd}");
+            }
+            let allowed = execute_command(
+                r#"read_file { path: "Cargo.toml", start_line: 1, end_line: 2 }"#,
+                &workers,
+            )
+            .expect("read_file must remain available in read-only mode");
+            assert!(allowed.contains("name = \"ztmcp\""), "{allowed}");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tools::tests::read_only_blocks_mutating_commands",
+                "--nocapture",
+            ])
+            .env("ZTMCP_RO_CHILD", "1")
+            .env("ZTMCP_READ_ONLY", "1")
+            .status()
+            .expect("spawn isolated read-only test child");
+        assert!(status.success(), "read-only child test failed");
+    }
+
 }

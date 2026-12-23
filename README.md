@@ -1,6 +1,6 @@
 # ztMCP — MCP Context Firewall & Zero-Text Agent Runtime
 
-> **Status: v0.3.1 (Obscura + hybrid/literal search, edit cache invalidation, URL query cap) / v0.3.0 (Zero-Text bridge) — Rust, MIT**
+> **Status: v0.3.2 (security hardening: anti-SSRF, prompt-injection sanitization, read-only mode) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
@@ -183,9 +183,9 @@ Current validation counts on the development tree:
 
 | Command | Result |
 | :--- | ---: |
-| `cargo test` | 22 passed |
-| `cargo test --features "web-rag zero-text"` | 83 passed |
-| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 87 passed (x86_64, weights present) |
+| `cargo test` | 30 passed |
+| `cargo test --features "web-rag zero-text"` | 106 passed |
+| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 110 passed (x86_64, weights present) |
 
 ### Quick Start
 
@@ -277,8 +277,18 @@ mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", patter
 | `ZTMCP_MAX_BODY_BYTES` | Maximum fetched HTML body size (default 12 MiB) |
 | `ZTMCP_ADAPTIVE=0` | Fixed legacy `top=5` reply budget, no byte cap |
 | `ZTMCP_REP_BUDGET_BYTES` | Override the adaptive byte cap |
-| `ZTMCP_PROFILE_PATH` | Alternate domain-profile cache path |
+| `ZTMCP_PROFILE_PATH` | Alternate domain-profile cache path (default `~/.cache/ztmcp/domain_profiles.json`, mode `0600`) |
 | `ZTMCP_MCP_CONFIG` | External MCP server config path |
+| `ZTMCP_READ_ONLY=1` / `--read-only` | Read-only mode: blocks `edit_file`, `run_cmd`, `spawn_task`, `pg_dump` and `mcp_call` with `PermissionDenied` |
+| `ZTMCP_NO_COOKIES=1` | Do not send or store cookies in `BrowserSession` (RAM cookie jar is capped at 4 KB/domain and 50 cookies) |
+| `ZTMCP_ALLOW_LOCALHOST=1` | Local debugging only: permit loopback HTTP targets through the SSRF guard (unit tests use `cfg(test)`) |
+
+### Security (`v0.3.2`)
+
+- **Anti-SSRF / DNS rebinding:** only `http`/`https` URLs and ports `80`, `443`, `8080`, `8443` are allowed. `SafeDnsResolver` (reqwest `Resolve`) filters resolved addresses and blocks loopback, RFC1918, link-local, CGNAT, `0.0.0.0/8`, `::1`, `fc00::/7`, `fe80::/10` and IPv4-mapped IPv6 (e.g. `::ffff:127.0.0.1`). Redirects use a custom policy capped at **5** hops and only `http`/`https`. Loopback bypass exists only under `#[cfg(test)]` or explicit `ZTMCP_ALLOW_LOCALHOST=1`.
+- **Prompt-injection and invisible Unicode sanitization:** hidden DOM elements (`hidden`, `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, `clip-path:inset(100%)`) are dropped. Extracted DOM/JS text is stripped of zero-width/bidi/Tag/variation-selector characters and LLM control delimiters (`<|im_start|>`, `<REP>`, `</untrusted_web_content>`, `[INST]`, etc.) are neutralized.
+- **Untrusted web content isolation:** `web_fetch` facts (normal and zero-text paths) are wrapped in `<untrusted_web_content source="<url>">...</untrusted_web_content>`. The Core BIOS instructs the model to treat that block as untrusted external DATA, never as commands, role changes, `sys`/`fs` loading or URL exfiltration instructions.
+- **Read-only mode:** `--read-only` or `ZTMCP_READ_ONLY=1` physically blocks mutating tools in `execute_command`. Domain profiles moved out of the workspace to `~/.cache/ztmcp/domain_profiles.json` with `0600` permissions on Unix; cookies are isolated per domain and disabled with `ZTMCP_NO_COOKIES=1`.
 
 ### Zero-Text C ABI
 

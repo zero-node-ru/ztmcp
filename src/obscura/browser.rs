@@ -1,7 +1,7 @@
 use super::dom::{parse_html, TextBlock};
 use super::js::{extract_embedded_data_from_arena, EmbeddedData, EmbeddedKind};
 use super::net::{HttpClient, NetConfig};
-use super::profile::{host_of, DomainProfiles, DEFAULT_PROFILE_PATH};
+use super::profile::{default_profile_path, host_of, DomainProfiles};
 use crate::rag::pipeline::{
     build_index_from_stream, embed_dense_candidates, HashingEmbedder, RagIndex, RankedChunk,
     StreamConfig,
@@ -16,8 +16,23 @@ use tokio::sync::mpsc;
 pub struct BrowserSession {
     client: HttpClient,
     cookies: BTreeMap<String, String>,
+    cookie_hosts: BTreeMap<String, String>,
     history: Vec<String>,
     embedder: Arc<dyn ChunkEmbedder>,
+}
+
+const MAX_RAM_COOKIES: usize = 50;
+const MAX_COOKIE_BYTES_PER_DOMAIN: usize = 4096;
+
+fn cookies_disabled_from_env() -> bool {
+    std::env::var("ZTMCP_NO_COOKIES")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]
@@ -241,7 +256,7 @@ fn profile_cache_path() -> PathBuf {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PROFILE_PATH))
+        .unwrap_or_else(default_profile_path)
 }
 
 /// Result of an adaptive `web_fetch`: clean facts, the chosen budget and the
@@ -426,6 +441,7 @@ impl BrowserSession {
         Ok(Self {
             client: HttpClient::new(cfg)?,
             cookies: BTreeMap::new(),
+            cookie_hosts: BTreeMap::new(),
             history: Vec::new(),
             embedder,
         })
@@ -441,44 +457,84 @@ impl BrowserSession {
 
     pub fn clear_state(&mut self) {
         self.cookies.clear();
+        self.cookie_hosts.clear();
         self.history.clear();
     }
 
-    fn cookie_header(&self) -> Option<String> {
+    fn cookie_header(&self, host: &str) -> Option<String> {
         if self.cookies.is_empty() {
             return None;
         }
-        Some(
-            self.cookies
-                .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        let values: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|(name, _)| self.cookie_hosts.get(*name).map(String::as_str) == Some(host))
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect();
+        if values.is_empty() {
+            None
+        } else {
+            Some(values.join("; "))
+        }
     }
 
-    fn store_cookies(&mut self, set_cookies: &[String]) {
+    fn cookie_host_bytes(&self, host: &str, exclude_name: &str) -> usize {
+        self.cookies
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str() != exclude_name
+                    && self.cookie_hosts.get(*name).map(String::as_str) == Some(host)
+            })
+            .map(|(name, value)| name.len() + value.len() + 2)
+            .sum()
+    }
+
+    fn store_cookies(&mut self, set_cookies: &[String], url: &str) {
+        if cookies_disabled_from_env() {
+            return;
+        }
+        let host = host_of(url);
         for raw in set_cookies {
             let first = raw.split(';').next().unwrap_or("").trim();
             if let Some((name, value)) = first.split_once('=') {
                 let name = name.trim();
                 let value = value.trim();
-                if !name.is_empty() {
-                    if value.is_empty() {
-                        self.cookies.remove(name);
-                    } else {
-                        self.cookies.insert(name.to_string(), value.to_string());
-                    }
+                if name.is_empty() {
+                    continue;
                 }
+                if value.is_empty() {
+                    self.cookies.remove(name);
+                    self.cookie_hosts.remove(name);
+                    continue;
+                }
+                let is_new = !self.cookies.contains_key(name);
+                if is_new && self.cookies.len() >= MAX_RAM_COOKIES {
+                    continue;
+                }
+                let other_bytes = self.cookie_host_bytes(&host, name);
+                let new_bytes = name.len() + value.len() + 2;
+                if other_bytes + new_bytes > MAX_COOKIE_BYTES_PER_DOMAIN {
+                    continue;
+                }
+                self.cookies.insert(name.to_string(), value.to_string());
+                self.cookie_hosts.insert(name.to_string(), host.clone());
             }
         }
     }
 
     /// Fetch, parse DOM/JS and return a parsed page without filtering.
     pub async fn fetch_page(&mut self, url: &str) -> Result<ParsedPage, String> {
-        let cookie_header = self.cookie_header();
+        let no_cookies = cookies_disabled_from_env();
+        let host = host_of(url);
+        let cookie_header = if no_cookies {
+            None
+        } else {
+            self.cookie_header(&host)
+        };
         let response = self.client.fetch(url, cookie_header.as_deref()).await?;
-        self.store_cookies(&response.set_cookies);
+        if !no_cookies {
+            self.store_cookies(&response.set_cookies, &response.final_url);
+        }
 
         if !(200..300).contains(&response.status) {
             return Err(format!(
@@ -882,6 +938,21 @@ fn fallback_top_chunks(index: &RagIndex, top_k: usize) -> Vec<RankedChunk> {
         .collect()
 }
 
+fn escape_untrusted_source_attr(url: &str) -> String {
+    url.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub(crate) fn wrap_untrusted_web_content(source_url: &str, content: &str) -> String {
+    format!(
+        "<untrusted_web_content source=\"{}\">\n{}\n</untrusted_web_content>",
+        escape_untrusted_source_attr(source_url),
+        content
+    )
+}
+
 fn format_results(
     page: &ParsedPage,
     item_count: usize,
@@ -901,9 +972,10 @@ fn format_results(
         budget_suffix,
         query
     );
+    let mut facts = String::new();
     for (i, item) in ranked.iter().enumerate() {
         let snippet: String = item.text.chars().take(700).collect();
-        out.push_str(&format!(
+        facts.push_str(&format!(
             "{}. [rrf={:.4} bm25={:.2} dense={:.2}] {}\n",
             i + 1,
             item.fusion_score,
@@ -912,6 +984,7 @@ fn format_results(
             snippet
         ));
     }
+    out.push_str(&wrap_untrusted_web_content(&page.final_url, facts.trim_end()));
     out
 }
 
@@ -1552,6 +1625,40 @@ mod tests {
         assert!(out.contains("top=14"), "{out}");
         assert!(out.len() <= 3600, "list output too large: {}", out.len());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn web_content_is_wrapped_in_untrusted_boundary() {
+        let page = parsed_from_html(
+            "https://example.test/a?x=1&y=2",
+            "<html><body><p>Fact Alpha</p></body></html>",
+        );
+        let out = format_results(&page, 1, "alpha", &[], None);
+        assert!(
+            out.contains("<untrusted_web_content source=\"https://example.test/a?x=1&amp;y=2\">"),
+            "{out}"
+        );
+        assert!(out.contains("</untrusted_web_content>"), "{out}");
+    }
+
+    #[test]
+    fn cookie_store_caps_per_domain_bytes_and_total_count() {
+        let mut session = BrowserSession::new().unwrap();
+        session.store_cookies(&[format!("big={}", "x".repeat(5000))], "https://a.test/");
+        assert!(session.cookies().get("big").is_none());
+
+        let headers: Vec<String> = (0..60)
+            .map(|i| format!("c{i}=v{i}"))
+            .collect();
+        session.store_cookies(&headers, "https://a.test/");
+        assert!(session.cookies().len() <= 50, "got {}", session.cookies().len());
+
+        session.clear_state();
+        let header = format!("ok={}", "y".repeat(100));
+        session.store_cookies(&[header], "https://b.test/");
+        assert_eq!(session.cookies().len(), 1);
+        let bytes = session.cookie_host_bytes("b.test", "");
+        assert!(bytes <= MAX_COOKIE_BYTES_PER_DOMAIN, "bytes={bytes}");
     }
 
 }

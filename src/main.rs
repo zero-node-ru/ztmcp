@@ -11,11 +11,19 @@ use std::io::{self, BufRead, Write};
 async fn main() {
     let args: Vec<String> = env::args().collect();
     let workers = TaskManager::default();
+    if args.iter().skip(1).any(|a| a == "--read-only") {
+        env::set_var("ZTMCP_READ_ONLY", "1");
+    }
     if args.iter().any(|a| a == "--mcp-server") {
         run_mcp_stdio_bridge(workers);
         return;
     }
-    let task = args.get(1).cloned().unwrap_or_else(|| "Inspect workspace using read_file.".into());
+    let task = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .cloned()
+        .unwrap_or_else(|| "Inspect workspace using read_file.".into());
     run_autonomous_cli(task, workers).await;
 }
 
@@ -73,7 +81,7 @@ fn run_mcp_stdio_bridge(workers: TaskManager) {
 fn mcp_cmd_schema_hint() -> String {
     [
         "Single compact tMCP command string, e.g. <CMD>code_search { path: \"/repo\", query: \"0xdeadbeef\", mode: \"literal\", scope: \"refs\", refresh: true }</CMD>.",
-        "v0.3.1 signatures:",
+        "v0.3.2 signatures:",
         "- code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }",
         "- web_fetch { url: String, query: String } — query may start with \"list all ...\" (also \"all ...\", \"полный список ...\", \"все ...\") for the wider 14-line / 3200B list budget; 2 unique queries per URL in the 300s cache.",
     ]
