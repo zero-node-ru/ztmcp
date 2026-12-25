@@ -119,4 +119,25 @@ mod tests {
             let _ = fs::remove_file(path);
         }
     }
+    #[test]
+    fn guard_output_spill_file_preserves_full_untrusted_wrapper() {
+        let payload = format!(
+            "<untrusted_web_content source=\"https://example.test/\">\n{}\n</untrusted_web_content>",
+            "z".repeat(SPILL_THRESHOLD_BYTES + 2000)
+        );
+        let out = guard_output(&payload);
+        assert!(out.contains("Output spilled"), "{out}");
+        let path = out
+            .lines()
+            .next()
+            .and_then(|line| line.split("-> ").nth(1))
+            .and_then(|rest| rest.split(" |").next())
+            .expect("spill path");
+        let content = fs::read_to_string(path).expect("read spill file");
+        assert_eq!(content, payload);
+        assert!(content.starts_with("<untrusted_web_content source=\"https://example.test/\">"));
+        assert!(content.ends_with("</untrusted_web_content>"));
+        let _ = fs::remove_file(path);
+    }
+
 }

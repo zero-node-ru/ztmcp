@@ -72,14 +72,20 @@ impl ParsedPage {
         let has_text_blocks = !items.is_empty();
         let dom_chars: usize = items.iter().map(|s| s.chars().count()).sum();
         // State variables (`__PINIA_STATE__`, `__NUXT__`, `__INITIAL_STATE__`)
-        // repeat DOM content as JSON, with HTML strings and metadata keys. Keep
-        // them only as a fallback for SPA shells that render almost no DOM text.
+        // and `__NEXT_DATA__` repeat DOM content as JSON, with HTML strings and
+        // metadata keys. Keep them only as a fallback for SPA shells that render
+        // almost no DOM text.
         let suppress_state = has_text_blocks && dom_chars >= 400;
         for data in &self.embedded {
             if has_text_blocks && data.kind == EmbeddedKind::JsonLd {
                 continue;
             }
-            if suppress_state && data.kind == EmbeddedKind::StateVariable {
+            if suppress_state
+                && matches!(
+                    data.kind,
+                    EmbeddedKind::StateVariable | EmbeddedKind::NextData
+                )
+            {
                 continue;
             }
             let text = data.searchable_text();
@@ -1659,6 +1665,73 @@ mod tests {
         assert_eq!(session.cookies().len(), 1);
         let bytes = session.cookie_host_bytes("b.test", "");
         assert!(bytes <= MAX_COOKIE_BYTES_PER_DOMAIN, "bytes={bytes}");
+    }
+
+    #[test]
+    fn suppresses_next_data_when_dom_text_is_sufficient() {
+        let body = "This Next.js page renders real article text about Wikimedia hardware and local language models directly in the DOM, with enough characters to make the raw state payload redundant. ".repeat(4);
+        let html = format!(
+            r#"<html><head>
+              <script id="__NEXT_DATA__" type="application/json">
+                {{"props":{{"pageProps":{{"title":"NextDataOnlyMarker","price":42}}}}}}
+              </script>
+            </head><body><main><h1>Real DOM Heading</h1><p>{body}</p></main></body></html>"#
+        );
+        let page = parsed_from_html("https://example.test/article", &html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("Real DOM Heading"), "{joined}");
+        assert!(!joined.contains("NextDataOnlyMarker"), "NextData duplicated DOM: {joined}");
+    }
+
+    #[test]
+    fn keeps_next_data_on_spa_shell_with_little_dom_text() {
+        let html = r#"<html><head>
+          <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"title":"NextDataOnlyMarker","price":42}}}
+          </script>
+        </head><body><div id="root"></div></body></html>"#;
+        let page = parsed_from_html("https://example.test/spa", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("NextDataOnlyMarker"), "SPA NextData lost: {joined}");
+    }
+
+    #[test]
+    fn untrusted_wrapper_survives_spill_with_large_rep_budget() {
+        let page = parsed_from_html(
+            "https://example.test/long?x=1&y=2",
+            "<html><body><p>Body</p></body></html>",
+        );
+        let ranked: Vec<RankedChunk> = (0..6)
+            .map(|i| RankedChunk {
+                id: i,
+                text: format!("fact {i} {}", "x".repeat(700)),
+                fusion_score: 1.0,
+                bm25_score: 1.0,
+                dense_score: 0.0,
+            })
+            .collect();
+        let budget = AdaptiveBudget {
+            max_chunks: 6,
+            max_bytes: 8000,
+        };
+        let out = format_results(&page, 1, "fact", &ranked, Some(budget));
+        assert!(out.len() > 3600, "test output must spill: {}", out.len());
+        let spilled = crate::guard::guard_output(&out);
+        assert!(spilled.contains("Output spilled"), "{spilled}");
+        let path = spilled
+            .lines()
+            .next()
+            .and_then(|line| line.split("-> ").nth(1))
+            .and_then(|rest| rest.split(" |").next())
+            .expect("spill path");
+        let content = std::fs::read_to_string(path).expect("read spill file");
+        assert_eq!(content, out, "spill file must preserve the full output");
+        assert!(
+            content.contains("<untrusted_web_content source=\"https://example.test/long?x=1&amp;y=2\">"),
+            "{content}"
+        );
+        assert!(content.contains("</untrusted_web_content>"), "{content}");
+        let _ = std::fs::remove_file(path);
     }
 
 }

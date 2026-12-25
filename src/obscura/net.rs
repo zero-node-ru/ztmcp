@@ -10,6 +10,59 @@ use std::time::Duration;
 pub const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+/// Neutral User-Agent for Wikimedia hosts, which rate-limit or reject
+/// browser-impersonating tokens on some endpoints.
+pub const WIKI_USER_AGENT: &str = "WikiReader/1.0 (https://example.org)";
+
+fn env_override(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn browser_user_agent() -> String {
+    env_override("ZTMCP_USER_AGENT").unwrap_or_else(|| BROWSER_USER_AGENT.to_string())
+}
+
+fn wiki_user_agent() -> String {
+    env_override("ZTMCP_WIKI_USER_AGENT").unwrap_or_else(|| WIKI_USER_AGENT.to_string())
+}
+
+fn is_wikimedia_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host == "wikipedia.org"
+        || host.ends_with(".wikipedia.org")
+        || host == "wikimedia.org"
+        || host.ends_with(".wikimedia.org")
+}
+
+fn select_user_agent<'a>(host: &str, browser: &'a str, wiki: &'a str) -> &'a str {
+    if is_wikimedia_host(host) {
+        wiki
+    } else {
+        browser
+    }
+}
+
+/// Pick the request User-Agent for a host, honouring `ZTMCP_USER_AGENT` and
+/// `ZTMCP_WIKI_USER_AGENT`.
+pub fn user_agent_for_host(host: &str) -> String {
+    if is_wikimedia_host(host) {
+        wiki_user_agent()
+    } else {
+        browser_user_agent()
+    }
+}
+
+/// Pick the request User-Agent for a URL's host.
+pub fn user_agent_for_url(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(user_agent_for_host))
+        .unwrap_or_else(browser_user_agent)
+}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_MAX_REDIRECTS: usize = 5;
@@ -240,7 +293,7 @@ fn build_reqwest_client(cfg: &NetConfig) -> Result<reqwest::Client, String> {
         .connect_timeout(cfg.connect_timeout)
         .redirect(build_redirect_policy(cfg.max_redirects))
         .dns_resolver(Arc::new(SafeDnsResolver))
-        .user_agent(BROWSER_USER_AGENT)
+        .user_agent(browser_user_agent())
         .build()
         .map_err(|e| format!("http client init failed: {}", e))
 }
@@ -271,16 +324,27 @@ impl HttpClient {
         url: &str,
         cookie_header: Option<&str>,
     ) -> Result<FetchResponse, String> {
-        validate_url(url)?;
+        let parsed = validate_url(url)?;
+        let request_host = parsed.host_str().unwrap_or("").to_string();
+        let is_wikimedia = is_wikimedia_host(&request_host);
+        let user_agent = user_agent_for_host(&request_host);
         let mut request = self
             .client
-            .get(url)
-            .header(USER_AGENT, BROWSER_USER_AGENT)
+            .get(parsed)
+            .header(USER_AGENT, user_agent)
             .header(
                 ACCEPT,
                 "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             )
             .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9,ru;q=0.8");
+        if !is_wikimedia {
+            request = request
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", "none")
+                .header("Sec-Fetch-User", "?1")
+                .header("Upgrade-Insecure-Requests", "1");
+        }
         if let Some(cookies) = cookie_header {
             if !cookies.trim().is_empty() {
                 request = request.header(COOKIE, cookies);
@@ -391,5 +455,38 @@ mod tests {
     fn redirect_policy_caps_at_five_and_allows_http_https_only() {
         assert_eq!(DEFAULT_MAX_REDIRECTS, 5);
         let _ = build_redirect_policy(50);
+    }
+
+    #[test]
+    fn selects_wiki_user_agent_for_wikipedia_and_wikimedia_hosts() {
+        assert_eq!(WIKI_USER_AGENT, "WikiReader/1.0 (https://example.org)");
+        for host in [
+            "ru.wikipedia.org",
+            "en.wikipedia.org",
+            "upload.wikimedia.org",
+            "commons.wikimedia.org",
+        ] {
+            assert_eq!(
+                select_user_agent(host, BROWSER_USER_AGENT, WIKI_USER_AGENT),
+                WIKI_USER_AGENT,
+                "host {host} must use the Wikimedia User-Agent"
+            );
+        }
+        assert_eq!(
+            select_user_agent("example.com", BROWSER_USER_AGENT, WIKI_USER_AGENT),
+            BROWSER_USER_AGENT
+        );
+        assert_eq!(
+            select_user_agent("notwikipedia.org", BROWSER_USER_AGENT, WIKI_USER_AGENT),
+            BROWSER_USER_AGENT
+        );
+    }
+
+    #[test]
+    fn navigation_headers_are_for_non_wikimedia_hosts_only() {
+        assert!(is_wikimedia_host("ru.wikipedia.org"));
+        assert!(is_wikimedia_host("en.wikipedia.org"));
+        assert!(!is_wikimedia_host("example.com"));
+        assert!(!is_wikimedia_host("notwikipedia.org"));
     }
 }
