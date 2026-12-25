@@ -51,7 +51,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 #### `[WEB]` — Obscura
 
 - Pure-Rust DOM arena and text extractor: removes `script`, `style`, `nav`, `footer`, `svg` and ad-like blocks while preserving headings, links and lists.
-- Embedded JS/JSON state extraction (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const` state) without a browser or V8. When the page already renders enough DOM text (`>= 400` chars), `__NEXT_DATA__` is suppressed to avoid duplicate noise; on thin SPA shells (`< 400` chars) it is kept as a fallback.
+- Embedded JS/JSON state extraction (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const` state) without a browser or V8. When the page already renders enough DOM text (`>= 400` chars), `__NEXT_DATA__` is suppressed to avoid duplicate noise; on thin SPA shells (`< 400` chars) it is kept as a fallback. React Server Components payloads (`self.__next_f.push(...)`, `$r`/`$L`/`$Sreact` marker arrays) are tagged as `RscPayload`, suppressed once DOM text reaches `250` chars, and stripped of React/Next technical keys (`className`, `buildId`, `assetPrefix`, `rsc`, `__N_SSG`, `__N_SSP`) and marker strings (`$undefined`, `$r`, `$L...`).
 - Adaptive `BAAI/bge-m3` cascade: CPU INT8 ONNX, 1024-dim CLS + L2 normalization, **0 MB VRAM**.
 - `dense_candidate_cap` keeps semantic ranking affordable on large pages:
   - `total_chunks <= 32`: embed all chunks;
@@ -184,8 +184,8 @@ Current validation counts on the development tree:
 | Command | Result |
 | :--- | ---: |
 | `cargo test` | 31 passed |
-| `cargo test --features "web-rag zero-text"` | 112 passed |
-| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 116 passed (x86_64, weights present) |
+| `cargo test --features "web-rag zero-text"` | 116 passed |
+| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 120 passed (x86_64, weights present) |
 
 ### Quick Start
 

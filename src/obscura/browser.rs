@@ -76,8 +76,12 @@ impl ParsedPage {
         // metadata keys. Keep them only as a fallback for SPA shells that render
         // almost no DOM text.
         let suppress_state = has_text_blocks && dom_chars >= 400;
+        let suppress_rsc = has_text_blocks && dom_chars >= 250;
         for data in &self.embedded {
             if has_text_blocks && data.kind == EmbeddedKind::JsonLd {
+                continue;
+            }
+            if suppress_rsc && data.kind == EmbeddedKind::RscPayload {
                 continue;
             }
             if suppress_state
@@ -1732,6 +1736,40 @@ mod tests {
         );
         assert!(content.contains("</untrusted_web_content>"), "{content}");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn react_dev_like_page_suppresses_rsc_noise_and_keeps_article_text() {
+        let paragraph = "React Server Components let you write UI that can be rendered and streamed ahead of time, and they integrate with Next.js App Router pages so that articles and documentation remain readable without shipping a browser engine. ".repeat(4);
+        let html = format!(
+            r#"<html><head>
+              <script>self.__next_f.push([1,"0:[\"$r\",\"h2\",null,{{\"children\":\"Noise\"}}]\n1:{{\"children\":\"RSCOnlyMarker\",\"className\":\"hidden\",\"buildId\":\"xyz\",\"rsc\":1,\"__N_SSG\":true}}"])</script>
+              <script>self.__next_f.push([1,"[\"$r\",\"h2\",null,{{\"children\":\"Noise\"}}]"])</script>
+            </head><body><main>
+              <h1>React Server Components</h1>
+              <p>{paragraph}</p>
+            </main></body></html>"#
+        );
+        let page = parsed_from_html("https://react.dev/learn/server-components", &html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("React Server Components"), "{joined}");
+        assert!(joined.contains("React Server Components let you write UI"), "{joined}");
+        assert!(!joined.contains("$r"), "RSC marker leaked: {joined}");
+        assert!(!joined.contains("h2"), "RSC tag leaked: {joined}");
+        assert!(!joined.contains("RSCOnlyMarker"), "RSC payload not suppressed: {joined}");
+    }
+
+    #[test]
+    fn spa_without_dom_keeps_useful_rsc_text_without_markers() {
+        let html = r#"<html><head>
+          <script>self.__next_f.push([1,"0:[\"$r\",\"h2\",null,{\"children\":\"SPA Useful Article Text\",\"className\":\"title\"}]"])</script>
+        </head><body><div id="root"></div></body></html>"#;
+        let page = parsed_from_html("https://react.dev/spa", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("SPA Useful Article Text"), "{joined}");
+        assert!(!joined.contains("$r"), "RSC marker leaked: {joined}");
+        assert!(!joined.contains("h2"), "RSC tag leaked: {joined}");
+        assert!(!joined.contains("className"), "technical key leaked: {joined}");
     }
 
 }
