@@ -1,6 +1,6 @@
 # ztMCP — MCP Context Firewall & Zero-Text Agent Runtime
 
-> **Status: v0.3.4 (built-in `web_search` via Bing RSS / `ZTMCP_SEARCH_URL` and optional `ZTMCP_RENDER_URL` fallback) — Rust, MIT**
+> **Status: v0.3.5 (built-in `web_search` via Bing RSS / `ZTMCP_SEARCH_URL` and optional `ZTMCP_RENDER_URL` fallback with `waitForTimeout` + prose-aware SPA detection) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
@@ -52,7 +52,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 
 - Pure-Rust DOM arena and text extractor: removes `script`, `style`, `nav`, `footer`, `svg` and ad-like blocks while preserving headings, links and lists.
 - Built-in `web_search { query }` (`v0.3.4`): searches Bing RSS (`https://www.bing.com/search?q=<query>&format=rss`) by default, parses `<item>` title/link/description blocks, decodes HTML/XML entities, runs `sanitize_extracted_text` and returns the top 6 results as compact `1. Title — URL` + snippet lines inside `<untrusted_web_content>`. When `ZTMCP_SEARCH_URL` is set (for example a local SearXNG at `http://127.0.0.1:8888`), it queries `<ZTMCP_SEARCH_URL>/search?q=<query>&format=json` (`results[].{title,url,content}`) and automatically falls back to Bing RSS if the local instance is unavailable. Loopback/private connections are permitted strictly for the exact configured `(host, port)` pair; neighboring local ports stay blocked.
-- Optional render backend (`v0.3.4`): with `ZTMCP_RENDER_URL` unset, behavior is the unchanged pure-Rust `reqwest` path. When set (for example `http://127.0.0.1:3000` for `browserless/chrome`), a direct fetch returning `403` or a parsed DOM that is an empty JS shell (`dom_chars < 250` with no `NextData`/`JSON-LD`) triggers `POST <ZTMCP_RENDER_URL>/content` with `{"url": "<target>"}` and parses the rendered HTML through the normal DOM arena, sanitizer and `<untrusted_web_content>` wrapper. The target URL still passes full anti-SSRF validation first, and the renderer connection is restricted to its exact configured `(host, port)`.
+- Optional render backend (`v0.3.5`): with `ZTMCP_RENDER_URL` unset, behavior is the unchanged pure-Rust `reqwest` path. When set (for example `http://127.0.0.1:3000` for `browserless/chrome`), a direct fetch returning `403` or a parsed DOM that looks like an empty JS shell triggers `POST <ZTMCP_RENDER_URL>/content`. The payload is `{"url": "<target>", "waitForTimeout": <ZTMCP_RENDER_WAIT_MS>, "gotoOptions": {"waitUntil": "domcontentloaded", "timeout": 25000}}`; the render request uses a dedicated client with timeout `waitForTimeout + 15 s` while keeping `SafeDnsResolver` and the exact `(host, port)` allowlist. The SPA detector counts real prose (`prose_chars`, excluding link URL tails `(...)` and skipping short link-heavy menus where >50% of characters are links): it falls back when `prose_chars < 300` and there is no `NextData`/`JSON-LD` structured payload. Rendered HTML is parsed through the normal DOM arena, sanitizer and `<untrusted_web_content>` wrapper; if the rendered page is still a Cloudflare-style `Just a moment...` / `Checking your browser` challenge with little content, ztMCP returns `web_fetch: target blocked by anti-bot challenge even after render`. The target URL still passes full anti-SSRF validation first.
 - Embedded JS/JSON state extraction (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const` state) without a browser or V8. When the page already renders enough DOM text (`>= 400` chars), `__NEXT_DATA__` is suppressed to avoid duplicate noise; on thin SPA shells (`< 400` chars) it is kept as a fallback. React Server Components payloads (`self.__next_f.push(...)`, `$r`/`$L`/`$Sreact` marker arrays) are tagged as `RscPayload`, suppressed once DOM text reaches `250` chars, and stripped of React/Next technical keys (`className`, `buildId`, `assetPrefix`, `rsc`, `__N_SSG`, `__N_SSP`) and marker strings (`$undefined`, `$r`, `$L...`).
 - Adaptive `BAAI/bge-m3` cascade: CPU INT8 ONNX, 1024-dim CLS + L2 normalization, **0 MB VRAM**.
 - `dense_candidate_cap` keeps semantic ranking affordable on large pages:
@@ -186,8 +186,8 @@ Current validation counts on the development tree:
 | Command | Result |
 | :--- | ---: |
 | `cargo test` | 31 passed |
-| `cargo test --features "web-rag zero-text"` | 122 passed |
-| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 126 passed (x86_64, weights present) |
+| `cargo test --features "web-rag zero-text"` | 123 passed |
+| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 127 passed (x86_64, weights present) |
 
 ### Quick Start
 
@@ -302,6 +302,7 @@ mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", patter
 | `ZTMCP_NO_COOKIES=1` | Do not send or store cookies in `BrowserSession` (RAM cookie jar is capped at 4 KB/domain and 50 cookies) |
 | `ZTMCP_SEARCH_URL` | Base URL of a local/private SearXNG instance (e.g. `http://127.0.0.1:8888`); enables JSON search with automatic Bing RSS fallback; exact `(host, port)` allowlist |
 | `ZTMCP_RENDER_URL` | Base URL of an optional browserless/chrome renderer (e.g. `http://127.0.0.1:3000`); enables `403`/empty-JS-shell fallback via `POST /content`; exact `(host, port)` allowlist |
+| `ZTMCP_RENDER_WAIT_MS` | Wait added after render navigation (`waitForTimeout`, default `8000`, clamped to `0..=20000` ms); render HTTP timeout is `wait + 15 s` |
 | `ZTMCP_ALLOW_LOCALHOST=1` | Local debugging only: permit loopback HTTP targets through the SSRF guard (unit tests use `cfg(test)`) |
 
 ### Security (`v0.3.2`)

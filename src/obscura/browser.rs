@@ -567,7 +567,7 @@ impl BrowserSession {
 
         if !(200..300).contains(&response.status) {
             if response.status == 403 {
-                if let Some(rendered) = self.try_render_fallback(url).await {
+                if let Some(rendered) = self.try_render_fallback(url).await? {
                     self.history.push(rendered.final_url.clone());
                     return Ok(rendered);
                 }
@@ -589,7 +589,7 @@ impl BrowserSession {
             embedded,
         };
         if needs_render_fallback(&page) {
-            if let Some(rendered) = self.try_render_fallback(url).await {
+            if let Some(rendered) = self.try_render_fallback(url).await? {
                 self.history.push(rendered.final_url.clone());
                 return Ok(rendered);
             }
@@ -598,19 +598,44 @@ impl BrowserSession {
         Ok(page)
     }
 
-    async fn try_render_fallback(&self, target_url: &str) -> Option<ParsedPage> {
-        let render_base = self.render_url.clone()?;
-        self.render_page(&render_base, target_url).await.ok()
+    async fn try_render_fallback(
+        &self,
+        target_url: &str,
+    ) -> Result<Option<ParsedPage>, String> {
+        let Some(render_base) = self.render_url.clone() else {
+            return Ok(None);
+        };
+        match self.render_page(&render_base, target_url).await {
+            Ok(page) => Ok(Some(page)),
+            Err(err) if err == ANTI_BOT_RENDER_ERROR => Err(err),
+            Err(_) => Ok(None),
+        }
     }
 
-    /// Optional "dumb" render fallback via a local browserless/chrome service.
+    /// Optional render fallback via a local browserless/chrome service.
     /// The target URL is still validated by the full anti-SSRF policy before
     /// the renderer is asked to fetch it.
     async fn render_page(&self, render_base: &str, target_url: &str) -> Result<ParsedPage, String> {
         super::net::validate_url(target_url)?;
+        let wait_ms = render_wait_ms_from_env();
         let endpoint = format!("{}/content", render_base.trim_end_matches('/'));
-        let payload = serde_json::json!({ "url": target_url }).to_string();
-        let response = self.client.post_json(&endpoint, &payload).await?;
+        let payload = serde_json::json!({
+            "url": target_url,
+            "waitForTimeout": wait_ms,
+            "gotoOptions": {
+                "waitUntil": "domcontentloaded",
+                "timeout": 25000
+            }
+        })
+        .to_string();
+        // Give the renderer enough time for navigation + waitForTimeout, while
+        // preserving SafeDnsResolver and the exact (host, port) allowlist.
+        let render_cfg = NetConfig {
+            timeout: Duration::from_millis(wait_ms.saturating_add(15_000)),
+            ..self.client.config().clone()
+        };
+        let render_client = HttpClient::new(render_cfg)?;
+        let response = render_client.post_json(&endpoint, &payload).await?;
         if !(200..300).contains(&response.status) {
             return Err(format!(
                 "render HTTP {} for target {}",
@@ -621,13 +646,17 @@ impl BrowserSession {
         let arena = parse_html(&html);
         let blocks = arena.extract_blocks();
         let embedded = extract_embedded_data_from_arena(&arena);
-        Ok(ParsedPage {
+        let page = ParsedPage {
             final_url: target_url.to_string(),
             fetched_bytes: html.len(),
             truncated: response.truncated,
             blocks,
             embedded,
-        })
+        };
+        if looks_like_antibot_challenge(&html) && prose_char_count(&page) < 300 {
+            return Err(ANTI_BOT_RENDER_ERROR.to_string());
+        }
+        Ok(page)
     }
 
     /// Fetch a page and stream extracted text/JS nodes into the RAG channel.
@@ -1080,21 +1109,111 @@ fn extract_rendered_html(body: &str, content_type: Option<&str>) -> String {
     body.to_string()
 }
 
-fn dom_char_count(page: &ParsedPage) -> usize {
-    page.blocks
-        .iter()
-        .map(|block| block.render().chars().count())
-        .sum()
+const ANTI_BOT_RENDER_ERROR: &str =
+    "web_fetch: target blocked by anti-bot challenge even after render";
+
+fn render_wait_ms_from_env() -> u64 {
+    std::env::var("ZTMCP_RENDER_WAIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(8000)
+        .min(20_000)
 }
 
-/// True when the parsed DOM is an empty JS shell: fewer than 250 characters
-/// of DOM text and no NextData/JSON-LD structured fallback payload.
+fn looks_like_antibot_challenge(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("just a moment...") || lower.contains("checking your browser")
+}
+
+fn looks_like_url_tail(inner: &str) -> bool {
+    let text = inner.trim();
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("//")
+        || lower.starts_with("www.")
+        || lower.starts_with('/')
+    {
+        return true;
+    }
+    if text.contains('/') {
+        return true;
+    }
+    // Domain-like tail such as `example.com` or `docs.rs/path`.
+    if let Some((_, tld)) = text.rsplit_once('.') {
+        let tld = tld.trim_end_matches('.');
+        return tld.len() >= 2 && tld.chars().all(|ch| ch.is_ascii_alphabetic());
+    }
+    false
+}
+
+/// Remove link URL tails `(https://...)` from a rendered text block and
+/// estimate how many characters belong to link labels + URLs.
+fn analyze_prose_block(text: &str) -> (usize, usize, usize) {
+    let total_chars = text.chars().count();
+    let bytes = text.as_bytes();
+    let mut prose = String::with_capacity(text.len());
+    let mut link_chars = 0usize;
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let Some(rel_open) = text[cursor..].find('(') else {
+            prose.push_str(&text[cursor..]);
+            break;
+        };
+        let open = cursor + rel_open;
+        let Some(rel_close) = text[open + 1..].find(')') else {
+            prose.push_str(&text[cursor..]);
+            break;
+        };
+        let close = open + 1 + rel_close;
+        let inner = &text[open + 1..close];
+        prose.push_str(&text[cursor..open]);
+        if looks_like_url_tail(inner) {
+            let tail_chars = text[open..=close].chars().count();
+            link_chars += tail_chars;
+            // Approximate the link label as the last word before `(url)`.
+            let prefix = text[cursor..open].trim_end();
+            let label_chars = prefix
+                .chars()
+                .rev()
+                .take_while(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                .count();
+            link_chars += label_chars;
+        } else {
+            prose.push_str(&text[open..=close]);
+        }
+        cursor = close + 1;
+    }
+    (prose.chars().count(), total_chars, link_chars)
+}
+
+fn prose_char_count(page: &ParsedPage) -> usize {
+    let mut total = 0usize;
+    for block in &page.blocks {
+        let rendered = block.render();
+        let (prose_chars, all_chars, link_chars) = analyze_prose_block(&rendered);
+        // Skip short navigation/menu lines where more than half the text is
+        // made of links (labels + URL tails).
+        if all_chars > 0 && link_chars * 2 > all_chars && prose_chars < 300 {
+            continue;
+        }
+        total += prose_chars;
+    }
+    total
+}
+
+/// True when the parsed DOM is an empty JS shell: fewer than 300 characters
+/// of real prose (URL tails and link-heavy menus excluded) and no
+/// NextData/JSON-LD structured fallback payload.
 fn needs_render_fallback(page: &ParsedPage) -> bool {
     let has_structured = page
         .embedded
         .iter()
         .any(|item| matches!(item.kind, EmbeddedKind::NextData | EmbeddedKind::JsonLd));
-    dom_char_count(page) < 250 && !has_structured
+    prose_char_count(page) < 300 && !has_structured
 }
 
 pub(crate) fn block_on<F>(fut: F) -> Result<F::Output, String>
@@ -1972,6 +2091,55 @@ mod tests {
         assert!(render_request.starts_with("POST /content "), "{render_request}");
         assert!(render_request.contains("\"url\""), "{render_request}");
         assert!(render_request.contains(&target_url), "{render_request}");
+        assert!(render_request.contains("\"waitForTimeout\""), "{render_request}");
+        assert!(render_request.contains("\"gotoOptions\""), "{render_request}");
+        assert!(render_request.contains("domcontentloaded"), "{render_request}");
+        let _ = target_handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_menu_page_triggers_render_fallback() {
+        let mut menu = String::from("<html><body><div>");
+        for i in 0..10 {
+            menu.push_str(&format!(
+                "<a href=\"https://example.test/docs/section-{}/getting-started\">Section {}</a> ",
+                i, i
+            ));
+        }
+        menu.push_str("</div></body></html>");
+        let menu_page = parsed_from_html("https://example.test/menu", &menu);
+        let rendered_total: usize = menu_page
+            .blocks
+            .iter()
+            .map(|block| block.render().chars().count())
+            .sum();
+        assert!(
+            rendered_total > 300,
+            "menu fixture must exceed 300 total chars: {rendered_total}"
+        );
+        assert!(
+            prose_char_count(&menu_page) < 300,
+            "menu fixture must have less than 300 prose chars: {}",
+            prose_char_count(&menu_page)
+        );
+        assert!(
+            needs_render_fallback(&menu_page),
+            "link-heavy menu shell must trigger render fallback"
+        );
+
+        let (target_addr, target_handle) =
+            spawn_single_response_server("200 OK", "text/html; charset=utf-8", menu).await;
+        let rendered_html = "<html><body><article><h1>Rendered Menu Page</h1><p>This browser-rendered article contains enough connected prose about distributed search engines and ranking pipelines to be treated as real page content rather than a navigation shell.</p></article></body></html>";
+        let (render_addr, render_handle) = spawn_render_server(rendered_html).await;
+        let mut session = rendered_session(render_addr);
+        let page = session
+            .fetch_page(&format!("http://{}/menu", target_addr))
+            .await
+            .unwrap();
+        assert!(page.stream_items().join(" ").contains("Rendered Menu Page"));
+        let render_request = render_handle.await.unwrap();
+        assert!(render_request.starts_with("POST /content "), "{render_request}");
+        assert!(render_request.contains("\"waitForTimeout\""), "{render_request}");
         let _ = target_handle.await.unwrap();
     }
 
