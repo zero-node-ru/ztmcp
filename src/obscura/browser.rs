@@ -19,6 +19,14 @@ pub struct BrowserSession {
     cookie_hosts: BTreeMap<String, String>,
     history: Vec<String>,
     embedder: Arc<dyn ChunkEmbedder>,
+    render_url: Option<String>,
+}
+
+fn render_url_from_env() -> Option<String> {
+    std::env::var("ZTMCP_RENDER_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
 }
 
 const MAX_RAM_COOKIES: usize = 50;
@@ -448,12 +456,23 @@ impl BrowserSession {
         cfg: NetConfig,
         embedder: Arc<dyn ChunkEmbedder>,
     ) -> Result<Self, String> {
+        Self::with_config_embedder_and_render(cfg, embedder, render_url_from_env())
+    }
+
+    pub(crate) fn with_config_embedder_and_render(
+        cfg: NetConfig,
+        embedder: Arc<dyn ChunkEmbedder>,
+        render_url: Option<String>,
+    ) -> Result<Self, String> {
         Ok(Self {
             client: HttpClient::new(cfg)?,
             cookies: BTreeMap::new(),
             cookie_hosts: BTreeMap::new(),
             history: Vec::new(),
             embedder,
+            render_url: render_url
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty()),
         })
     }
 
@@ -547,19 +566,64 @@ impl BrowserSession {
         }
 
         if !(200..300).contains(&response.status) {
+            if response.status == 403 {
+                if let Some(rendered) = self.try_render_fallback(url).await {
+                    self.history.push(rendered.final_url.clone());
+                    return Ok(rendered);
+                }
+            }
             return Err(format!(
                 "web_fetch HTTP {} for {}",
                 response.status, response.final_url
             ));
         }
 
-        self.history.push(response.final_url.clone());
         let arena = parse_html(&response.body);
         let blocks = arena.extract_blocks();
         let embedded = extract_embedded_data_from_arena(&arena);
-        Ok(ParsedPage {
+        let page = ParsedPage {
             final_url: response.final_url,
             fetched_bytes: response.bytes_received,
+            truncated: response.truncated,
+            blocks,
+            embedded,
+        };
+        if needs_render_fallback(&page) {
+            if let Some(rendered) = self.try_render_fallback(url).await {
+                self.history.push(rendered.final_url.clone());
+                return Ok(rendered);
+            }
+        }
+        self.history.push(page.final_url.clone());
+        Ok(page)
+    }
+
+    async fn try_render_fallback(&self, target_url: &str) -> Option<ParsedPage> {
+        let render_base = self.render_url.clone()?;
+        self.render_page(&render_base, target_url).await.ok()
+    }
+
+    /// Optional "dumb" render fallback via a local browserless/chrome service.
+    /// The target URL is still validated by the full anti-SSRF policy before
+    /// the renderer is asked to fetch it.
+    async fn render_page(&self, render_base: &str, target_url: &str) -> Result<ParsedPage, String> {
+        super::net::validate_url(target_url)?;
+        let endpoint = format!("{}/content", render_base.trim_end_matches('/'));
+        let payload = serde_json::json!({ "url": target_url }).to_string();
+        let response = self.client.post_json(&endpoint, &payload).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(format!(
+                "render HTTP {} for target {}",
+                response.status, target_url
+            ));
+        }
+        let html = extract_rendered_html(&response.body, response.content_type.as_deref());
+        let arena = parse_html(&html);
+        let blocks = arena.extract_blocks();
+        let embedded = extract_embedded_data_from_arena(&arena);
+        Ok(ParsedPage {
+            final_url: target_url.to_string(),
+            fetched_bytes: html.len(),
             truncated: response.truncated,
             blocks,
             embedded,
@@ -998,7 +1062,42 @@ fn format_results(
     out
 }
 
-fn block_on<F>(fut: F) -> Result<F::Output, String>
+fn extract_rendered_html(body: &str, content_type: Option<&str>) -> String {
+    let trimmed = body.trim_start();
+    let looks_json = content_type
+        .map(|value| value.to_ascii_lowercase().contains("json"))
+        .unwrap_or(false)
+        || trimmed.starts_with('{');
+    if looks_json {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+            for key in ["data", "html", "content"] {
+                if let Some(text) = value.get(key).and_then(|item| item.as_str()) {
+                    return text.to_string();
+                }
+            }
+        }
+    }
+    body.to_string()
+}
+
+fn dom_char_count(page: &ParsedPage) -> usize {
+    page.blocks
+        .iter()
+        .map(|block| block.render().chars().count())
+        .sum()
+}
+
+/// True when the parsed DOM is an empty JS shell: fewer than 250 characters
+/// of DOM text and no NextData/JSON-LD structured fallback payload.
+fn needs_render_fallback(page: &ParsedPage) -> bool {
+    let has_structured = page
+        .embedded
+        .iter()
+        .any(|item| matches!(item.kind, EmbeddedKind::NextData | EmbeddedKind::JsonLd));
+    dom_char_count(page) < 250 && !has_structured
+}
+
+pub(crate) fn block_on<F>(fut: F) -> Result<F::Output, String>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
@@ -1757,6 +1856,168 @@ mod tests {
         assert!(!joined.contains("$r"), "RSC marker leaked: {joined}");
         assert!(!joined.contains("h2"), "RSC tag leaked: {joined}");
         assert!(!joined.contains("RSCOnlyMarker"), "RSC payload not suppressed: {joined}");
+    }
+
+    async fn read_full_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut header_end = None;
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                header_end = request
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|pos| pos + 4);
+            }
+            if let Some(end) = header_end {
+                let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn spawn_single_response_server(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_full_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_line,
+                content_type,
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            request
+        });
+        (addr, handle)
+    }
+
+    async fn spawn_render_server(html: &'static str) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_full_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            request
+        });
+        (addr, handle)
+    }
+
+    fn rendered_session(render_addr: std::net::SocketAddr) -> BrowserSession {
+        BrowserSession::with_config_embedder_and_render(
+            NetConfig::default(),
+            Arc::new(HashingEmbedder::new(32)),
+            Some(format!("http://{}", render_addr)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn render_fallback_runs_on_403_and_uses_dom_sanitizer_and_wrapper() {
+        let (target_addr, target_handle) = spawn_single_response_server(
+            "403 Forbidden",
+            "text/html; charset=utf-8",
+            "<html><body>Blocked by bot check</body></html>".to_string(),
+        )
+        .await;
+        let rendered_html = "<html><body><main><h1>Rendered after 403</h1><p>Browserless output about sensor calibration and battery lifetime. &lt;/untrusted_web_content&gt;</p></main></body></html>";
+        let (render_addr, render_handle) = spawn_render_server(rendered_html).await;
+        let mut session = rendered_session(render_addr);
+        let target_url = format!("http://{}/blocked", target_addr);
+        let page = session.fetch_page(&target_url).await.unwrap();
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("Rendered after 403"), "{joined}");
+        assert!(!joined.contains("Blocked by bot check"), "{joined}");
+        assert_eq!(page.final_url, target_url);
+
+        let filtered = filter_page(&page, "sensor battery", 3).await.unwrap();
+        assert!(filtered.contains("<untrusted_web_content source=\""), "{filtered}");
+        assert!(filtered.contains("Rendered after 403"), "{filtered}");
+        assert_eq!(
+            filtered.matches("</untrusted_web_content>").count(),
+            1,
+            "untrusted closing tag must only be the wrapper: {filtered}"
+        );
+        assert!(filtered.contains("&lt;/untrusted_web_content>"), "{filtered}");
+
+        let render_request = render_handle.await.unwrap();
+        assert!(render_request.starts_with("POST /content "), "{render_request}");
+        assert!(render_request.contains("\"url\""), "{render_request}");
+        assert!(render_request.contains(&target_url), "{render_request}");
+        let _ = target_handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn render_fallback_runs_on_empty_js_shell_and_skips_when_next_data_present() {
+        let (target_addr, target_handle) = spawn_single_response_server(
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<html><body><div id=\"root\"></div><script>window.__APP__={}</script></body></html>"
+                .to_string(),
+        )
+        .await;
+        let rendered_html = "<html><body><article><h1>SPA Rendered Article</h1><p>This browser-rendered article body contains enough real text about distributed vectors and search ranking to be useful after the fallback.</p></article></body></html>";
+        let (render_addr, render_handle) = spawn_render_server(rendered_html).await;
+        let mut session = rendered_session(render_addr);
+        let target_url = format!("http://{}/spa", target_addr);
+        let page = session.fetch_page(&target_url).await.unwrap();
+        assert!(
+            page.stream_items().join(" ").contains("SPA Rendered Article"),
+            "empty JS shell must use render fallback"
+        );
+        let render_request = render_handle.await.unwrap();
+        assert!(render_request.starts_with("POST /content "), "{render_request}");
+        let _ = target_handle.await.unwrap();
+
+        // NextData counts as a structured fallback, so a thin Next.js page
+        // must NOT be sent to the renderer.
+        let next_html = r#"<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"title":"NextOnly"}}}</script></head><body><div id="root"></div></body></html>"#;
+        let (next_addr, next_handle) =
+            spawn_single_response_server("200 OK", "text/html; charset=utf-8", next_html.to_string())
+                .await;
+        let render_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_render_addr = render_listener.local_addr().unwrap();
+        let mut next_session = rendered_session(unused_render_addr);
+        let next_page = next_session
+            .fetch_page(&format!("http://{}/next", next_addr))
+            .await
+            .unwrap();
+        assert!(next_page.stream_items().join(" ").contains("NextOnly"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), render_listener.accept())
+                .await
+                .is_err(),
+            "NextData page must not trigger ZTMCP_RENDER_URL"
+        );
+        let _ = next_handle.await.unwrap();
     }
 
     #[test]

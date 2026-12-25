@@ -81,8 +81,9 @@ fn run_mcp_stdio_bridge(workers: TaskManager) {
 fn mcp_cmd_schema_hint() -> String {
     [
         "Single compact tMCP command string, e.g. <CMD>code_search { path: \"/repo\", query: \"0xdeadbeef\", mode: \"literal\", scope: \"refs\", refresh: true }</CMD>.",
-        "v0.3.3 signatures:",
+        "v0.3.4 signatures:",
         "- code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }",
+        "- web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>",
         "- web_fetch { url: String, query: String } — query may start with \"list all ...\" (also \"all ...\", \"полный список ...\", \"все ...\") for the wider 14-line / 3200B list budget; 2 unique queries per URL in the 300s cache.",
     ]
     .join("\n")

@@ -65,7 +65,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         }
         "load_cat" => match extract_field(args_str, "cat").unwrap_or_default().as_str() {
             "db" => "DB: pg_dump { url: String, out_file: String }".to_string(),
-            "web" => "Web: web_fetch { url: String, query: String }".to_string(),
+            "web" => "Web: web_fetch { url: String, query: String }; web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>".to_string(),
             "git" => "Git: run_cmd { cmd: \"git status -s\" }".to_string(),
             "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
             "net" => "NET: web_fetch { url: String, query: String }".to_string(),
@@ -127,6 +127,11 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             #[cfg(all(feature = "web-rag", not(feature = "zero-text")))]
             let output = crate::obscura::fetch_and_filter_blocking(&url, &query)?;
             output
+        }
+        #[cfg(feature = "web-rag")]
+        "web_search" => {
+            let query = extract_field(args_str, "query").ok_or("Missing field: query")?;
+            crate::obscura::web_search_blocking(&query)?
         }
         _ => return Err(format!("Unknown command: {}", name)),
     };

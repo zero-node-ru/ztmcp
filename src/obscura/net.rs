@@ -1,5 +1,5 @@
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, USER_AGENT};
 use reqwest::redirect::Policy;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -68,6 +68,75 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_MAX_REDIRECTS: usize = 5;
 const MAX_REDIRECTS: usize = 5;
 const ALLOWED_PORTS: &[u16] = &[80, 443, 8080, 8443];
+
+const SEARCH_URL_ENV: &str = "ZTMCP_SEARCH_URL";
+const RENDER_URL_ENV: &str = "ZTMCP_RENDER_URL";
+
+/// Exact `(host, port)` pair explicitly configured by the operator through
+/// `ZTMCP_SEARCH_URL` or `ZTMCP_RENDER_URL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+pub fn endpoint_from_base_url(raw: &str) -> Option<Endpoint> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = normalize_host(parsed.host_str()?);
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    Some(Endpoint { host, port })
+}
+
+fn endpoint_from_env(name: &str) -> Option<Endpoint> {
+    env_override(name).and_then(|value| endpoint_from_base_url(&value))
+}
+
+pub fn search_endpoint_from_env() -> Option<Endpoint> {
+    endpoint_from_env(SEARCH_URL_ENV)
+}
+
+pub fn render_endpoint_from_env() -> Option<Endpoint> {
+    endpoint_from_env(RENDER_URL_ENV)
+}
+
+fn configured_endpoints() -> Vec<Endpoint> {
+    [SEARCH_URL_ENV, RENDER_URL_ENV]
+        .iter()
+        .filter_map(|name| endpoint_from_env(name))
+        .collect()
+}
+
+fn endpoint_matches(host: &str, port: u16, endpoint: &Endpoint) -> bool {
+    normalize_host(host) == endpoint.host && port == endpoint.port
+}
+
+fn endpoint_pair_allowed(host: &str, port: u16, endpoints: &[Endpoint]) -> bool {
+    endpoints
+        .iter()
+        .any(|endpoint| endpoint_matches(host, port, endpoint))
+}
+
+fn host_matches_endpoint(host: &str, endpoints: &[Endpoint]) -> bool {
+    let host = normalize_host(host);
+    endpoints.iter().any(|endpoint| endpoint.host == host)
+}
 
 static STANDARD_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
@@ -183,6 +252,29 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let (a, b) = (o[0], o[1]);
+            a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(IpAddr::V4(v4));
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    is_loopback_ip(ip) || is_private_ip(ip)
+}
+
 fn ip_allowed(ip: IpAddr, allow_localhost: bool) -> bool {
     is_public_ip(ip) || (allow_localhost && is_loopback_ip(ip))
 }
@@ -197,7 +289,11 @@ fn host_is_loopback(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn validate_url_with_policy(url: &str, allow_localhost: bool) -> Result<reqwest::Url, String> {
+fn validate_url_with_endpoints(
+    url: &str,
+    allow_localhost: bool,
+    endpoints: &[Endpoint],
+) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL '{}': {}", url, e))?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -206,18 +302,24 @@ fn validate_url_with_policy(url: &str, allow_localhost: bool) -> Result<reqwest:
     let host = parsed
         .host_str()
         .ok_or_else(|| format!("blocked URL without host: {}", url))?;
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        if !ip_allowed(ip, allow_localhost) {
-            return Err(format!("blocked non-public address {} for {}", ip, url));
-        }
-    }
     let port = parsed
         .port()
         .or_else(|| parsed.port_or_known_default())
         .unwrap_or(0);
+    // Local/private access is allowed ONLY for the exact configured
+    // `(host, port)` endpoint pair, never for neighboring ports.
+    let endpoint_allowed = endpoint_pair_allowed(host, port, endpoints);
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        let allowed = is_public_ip(ip)
+            || (allow_localhost && is_loopback_ip(ip))
+            || (endpoint_allowed && is_local_or_private_ip(ip));
+        if !allowed {
+            return Err(format!("blocked non-public address {} for {}", ip, url));
+        }
+    }
     let port_ok = ALLOWED_PORTS.contains(&port);
     let local_port_exempt = allow_localhost && host_is_loopback(host);
-    if !port_ok && !local_port_exempt {
+    if !port_ok && !local_port_exempt && !endpoint_allowed {
         return Err(format!(
             "blocked URL port {} for {} (allowed: 80, 443, 8080, 8443)",
             port, url
@@ -226,8 +328,12 @@ fn validate_url_with_policy(url: &str, allow_localhost: bool) -> Result<reqwest:
     Ok(parsed)
 }
 
-fn validate_url(url: &str) -> Result<reqwest::Url, String> {
-    validate_url_with_policy(url, localhost_bypass_enabled())
+fn validate_url_with_policy(url: &str, allow_localhost: bool) -> Result<reqwest::Url, String> {
+    validate_url_with_endpoints(url, allow_localhost, &configured_endpoints())
+}
+
+pub(crate) fn validate_url(url: &str) -> Result<reqwest::Url, String> {
+    validate_url_with_endpoints(url, localhost_bypass_enabled(), &configured_endpoints())
 }
 
 /// DNS resolver that drops non-public results before the connection is made,
@@ -240,11 +346,17 @@ impl Resolve for SafeDnsResolver {
         let host = name.as_str().to_string();
         Box::pin(async move {
             let allow_localhost = localhost_bypass_enabled();
+            let endpoints = configured_endpoints();
+            let endpoint_host = host_matches_endpoint(&host, &endpoints);
             let lookup = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
             let allowed: Vec<SocketAddr> = lookup
-                .filter(|addr| ip_allowed(addr.ip(), allow_localhost))
+                .filter(|addr| {
+                    is_public_ip(addr.ip())
+                        || (allow_localhost && is_loopback_ip(addr.ip()))
+                        || (endpoint_host && is_local_or_private_ip(addr.ip()))
+                })
                 .collect();
             if allowed.is_empty() {
                 return Err(format!(
@@ -275,11 +387,19 @@ fn build_redirect_policy(max_redirects: usize) -> Policy {
         let host = next.host_str().unwrap_or("");
         let port = next.port().or_else(|| next.port_or_known_default()).unwrap_or(0);
         let allow_localhost = localhost_bypass_enabled();
-        if !ALLOWED_PORTS.contains(&port) && !(allow_localhost && host_is_loopback(host)) {
+        let endpoints = configured_endpoints();
+        let endpoint_allowed = endpoint_pair_allowed(host, port, &endpoints);
+        if !ALLOWED_PORTS.contains(&port)
+            && !(allow_localhost && host_is_loopback(host))
+            && !endpoint_allowed
+        {
             return attempt.error("redirect port is not allowed");
         }
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            if !ip_allowed(ip, allow_localhost) {
+            let allowed = is_public_ip(ip)
+                || (allow_localhost && is_loopback_ip(ip))
+                || (endpoint_allowed && is_local_or_private_ip(ip));
+            if !allowed {
                 return attempt.error("redirect target is not a public address");
             }
         }
@@ -351,62 +471,88 @@ impl HttpClient {
             }
         }
 
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|e| format!("request failed for {}: {}", url, e))?;
-
-        let final_url = response.url().to_string();
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let set_cookies = response
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
-            .collect::<Vec<_>>();
-
-        let max_bytes = self.cfg.max_body_bytes.max(1);
-        let mut bytes_received = 0usize;
-        let mut truncated = false;
-        let mut buffer: Vec<u8> = Vec::new();
-
-        // Stream body chunks directly into RAM with a hard byte cap.
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("body stream failed for {}: {}", final_url, e))?
-        {
-            if buffer.len() >= max_bytes {
-                truncated = true;
-                break;
-            }
-            let remaining = max_bytes - buffer.len();
-            if chunk.len() > remaining {
-                buffer.extend_from_slice(&chunk[..remaining]);
-                bytes_received += remaining;
-                truncated = true;
-                break;
-            }
-            buffer.extend_from_slice(&chunk);
-            bytes_received += chunk.len();
-        }
-
-        let body = String::from_utf8_lossy(&buffer).into_owned();
-        Ok(FetchResponse {
-            final_url,
-            status,
-            content_type,
-            body,
-            bytes_received,
-            truncated,
-            set_cookies,
-        })
+        read_fetch_response(response, self.cfg.max_body_bytes.max(1)).await
     }
+
+    /// POST a JSON payload to an explicitly configured endpoint (for example
+    /// `ZTMCP_RENDER_URL/content`). The URL still passes the same strict URL
+    /// validation, so only the exact configured `(host, port)` pair is allowed.
+    pub async fn post_json(&self, url: &str, payload: &str) -> Result<FetchResponse, String> {
+        let parsed = validate_url(url)?;
+        let request_host = parsed.host_str().unwrap_or("").to_string();
+        let request = self
+            .client
+            .post(parsed)
+            .header(USER_AGENT, user_agent_for_host(&request_host))
+            .header(ACCEPT, "text/html,application/json;q=0.9,*/*;q=0.8")
+            .header(CONTENT_TYPE, "application/json")
+            .body(payload.to_string());
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("request failed for {}: {}", url, e))?;
+        read_fetch_response(response, self.cfg.max_body_bytes.max(1)).await
+    }
+}
+
+async fn read_fetch_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<FetchResponse, String> {
+    let final_url = response.url().to_string();
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let set_cookies = response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+        .collect::<Vec<_>>();
+
+    let max_bytes = max_bytes.max(1);
+    let mut bytes_received = 0usize;
+    let mut truncated = false;
+    let mut buffer: Vec<u8> = Vec::new();
+
+    // Stream body chunks directly into RAM with a hard byte cap.
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("body stream failed for {}: {}", final_url, e))?
+    {
+        if buffer.len() >= max_bytes {
+            truncated = true;
+            break;
+        }
+        let remaining = max_bytes - buffer.len();
+        if chunk.len() > remaining {
+            buffer.extend_from_slice(&chunk[..remaining]);
+            bytes_received += remaining;
+            truncated = true;
+            break;
+        }
+        buffer.extend_from_slice(&chunk);
+        bytes_received += chunk.len();
+    }
+
+    let body = String::from_utf8_lossy(&buffer).into_owned();
+    Ok(FetchResponse {
+        final_url,
+        status,
+        content_type,
+        body,
+        bytes_received,
+        truncated,
+        set_cookies,
+    })
 }
 
 #[cfg(test)]
@@ -480,6 +626,74 @@ mod tests {
             select_user_agent("notwikipedia.org", BROWSER_USER_AGENT, WIKI_USER_AGENT),
             BROWSER_USER_AGENT
         );
+    }
+
+    #[test]
+    fn configured_local_endpoints_only_allow_exact_host_and_port() {
+        let search = endpoint_from_base_url("http://127.0.0.1:8888/").unwrap();
+        let render = endpoint_from_base_url("http://127.0.0.1:3000").unwrap();
+        assert_eq!(
+            search,
+            Endpoint {
+                host: "127.0.0.1".to_string(),
+                port: 8888
+            }
+        );
+        assert_eq!(render.port, 3000);
+        let endpoints = vec![search.clone(), render.clone()];
+
+        assert!(validate_url_with_endpoints(
+            "http://127.0.0.1:8888/search?q=rust&format=json",
+            false,
+            &endpoints
+        )
+        .is_ok());
+        assert!(validate_url_with_endpoints(
+            "http://127.0.0.1:3000/content",
+            false,
+            &endpoints
+        )
+        .is_ok());
+        // Neighboring local ports must stay blocked even with endpoints configured.
+        assert!(validate_url_with_endpoints("http://127.0.0.1:8080/", false, &endpoints).is_err());
+        assert!(validate_url_with_endpoints("http://127.0.0.1:8889/", false, &endpoints).is_err());
+        assert!(validate_url_with_endpoints("http://127.0.0.1:3001/", false, &endpoints).is_err());
+        // Exact host+port pair: render endpoint cannot use another allowed port.
+        assert!(
+            validate_url_with_endpoints("http://127.0.0.1:3000/", false, &[search.clone()])
+                .is_err()
+        );
+        assert!(
+            validate_url_with_endpoints("http://127.0.0.1:8888/", false, &[render.clone()])
+                .is_err()
+        );
+        // Exact host matching: localhost != 127.0.0.1.
+        assert!(validate_url_with_endpoints("http://localhost:8888/", false, &endpoints).is_err());
+
+        // Private LAN endpoints are allowed only on the exact configured pair.
+        let lan = endpoint_from_base_url("http://192.168.1.20:8888").unwrap();
+        assert!(validate_url_with_endpoints(
+            "http://192.168.1.20:8888/search",
+            false,
+            std::slice::from_ref(&lan)
+        )
+        .is_ok());
+        assert!(validate_url_with_endpoints(
+            "http://192.168.1.20:8080/",
+            false,
+            &[lan]
+        )
+        .is_err());
+
+        // Link-local metadata addresses stay blocked even if configured.
+        let metadata = endpoint_from_base_url("http://169.254.169.254:8888").unwrap();
+        assert!(validate_url_with_endpoints(
+            "http://169.254.169.254:8888/latest",
+            false,
+            &[metadata]
+        )
+        .is_err());
+        assert!(endpoint_from_base_url("file:///etc/passwd").is_none());
     }
 
     #[test]

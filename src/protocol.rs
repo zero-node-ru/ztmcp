@@ -10,6 +10,7 @@ pub fn build_bios_prompt() -> String {
 Instead of JSON schemas, invoke one tool per turn using compact Rust-like signatures inside <CMD>...</CMD> tags. Tool results arrive inside <REP>...</REP>.
 
 Core BIOS Commands:
+- web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>.
 - web_fetch { url: String, query: String } -> downloads the page, parses DOM/JS in RAM, and returns only the top-ranked relevant facts (never raw HTML). Prefer it over curl/run_cmd for HTTP/HTTPS URLs. Each URL allows 2 unique queries in the 300s RAM cache window: an identical repeat is served from cache at no cost, a 3rd unique query is rejected. Start query with "list all ...", "all ...", "полный список ...", or "все ..." for a wider 14-line / 3200 B listing budget.
 - code_outline { path: String, depth: Int } -> for local repos/directories ALWAYS start here to inspect structure (use depth: 1 for a large repo, never find/ls/tree in run_cmd): compact symbol/line outline without function bodies.
 - code_search { path: String, query: String, mode?: "hybrid"|"literal", scope?: "all"|"defs"|"refs", refresh?: Bool } -> for local lookup ALWAYS try this before grep/run_cmd: pass the repo root and a short 3-6 term query; in-RAM search (cached BM25 + identifier splitting, plus BGE-M3/RRF when available). mode: "hybrid" (default) for semantic or Russian queries; mode: "literal" for exact substrings, hex values, or config keys; scope: "refs" for call sites; scope: "defs" for declarations; scope: "all" (default) balances; refresh: true rereads files after external edits; returns definition-first ranked snippets.
@@ -62,6 +63,9 @@ mod tests {
             "code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }"
         ));
         assert!(bios.contains("web_fetch { url: String, query: String }"));
+        assert!(bios.contains(
+            "web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>"
+        ));
         assert!(bios.contains("\"list all ...\""));
         assert!(bios.contains("2 unique queries per URL"));
         assert!(bios.contains("load_cat { cat: \"git\" }"));
