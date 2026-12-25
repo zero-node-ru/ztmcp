@@ -1,6 +1,6 @@
 # ztMCP — MCP Context Firewall & Zero-Text Agent Runtime
 
-> **Status: v0.3.1 (Obscura + hybrid/literal search, edit cache invalidation, URL query cap) / v0.3.0 (Zero-Text bridge) — Rust, MIT**
+> **Status: v0.3.4 (built-in `web_search` via Bing RSS / `ZTMCP_SEARCH_URL` and optional `ZTMCP_RENDER_URL` fallback) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
@@ -27,7 +27,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 
 ## Four Roles in One Binary
 
-### 1. Compact Wire & Core BIOS (~570 tokens)
+### 1. Compact Wire & Core BIOS (~600 tokens)
 
 - `<CMD>` / `<REP>` / `<DONE>` wire format with a compact, self-contained Core BIOS.
 - A single MCP tool, `tmcp_exec`, instead of 10k+ tokens of verbose JSON Schemas.
@@ -43,7 +43,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 - **`>3.6 KB` spill guard:** oversized tool output is written to `.tmcp_tmp/<uuid>.out`; the model receives a short head/tail preview plus an **absolute path**.
 - **Bounded `read_file`:** responses are capped at roughly 3 KB and end with `[read_file truncated at line N; continue with start_line: N+1]`, preventing recursive spill when the model reads a spill file.
 - **Adaptive reply budget:** compact pages use `5` chunks / `1500 B`; heavy pages, large domains or multi-aspect queries use `9` chunks / `3000 B`.
-- **Per-host domain profile:** the chosen mode is cached in `.tmcp_tmp/domain_profiles.json` and shown in the `web_fetch_zt` header as `budget=9/3000B`.
+- **Per-host domain profile:** the chosen mode is cached in `~/.cache/ztmcp/domain_profiles.json` (mode `0600`) and shown in the `web_fetch_zt` header as `budget=9/3000B`.
 - **Argument tolerance:** the compact parser accepts quoted and unquoted scalar fields, so small syntax slips do not fail an otherwise valid tool call.
 
 ### 3. In-RAM Search & Compression Engines
@@ -51,7 +51,9 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 #### `[WEB]` — Obscura
 
 - Pure-Rust DOM arena and text extractor: removes `script`, `style`, `nav`, `footer`, `svg` and ad-like blocks while preserving headings, links and lists.
-- Embedded JS/JSON state extraction (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const` state) without a browser or V8.
+- Built-in `web_search { query }` (`v0.3.4`): searches Bing RSS (`https://www.bing.com/search?q=<query>&format=rss`) by default, parses `<item>` title/link/description blocks, decodes HTML/XML entities, runs `sanitize_extracted_text` and returns the top 6 results as compact `1. Title — URL` + snippet lines inside `<untrusted_web_content>`. When `ZTMCP_SEARCH_URL` is set (for example a local SearXNG at `http://127.0.0.1:8888`), it queries `<ZTMCP_SEARCH_URL>/search?q=<query>&format=json` (`results[].{title,url,content}`) and automatically falls back to Bing RSS if the local instance is unavailable. Loopback/private connections are permitted strictly for the exact configured `(host, port)` pair; neighboring local ports stay blocked.
+- Optional render backend (`v0.3.4`): with `ZTMCP_RENDER_URL` unset, behavior is the unchanged pure-Rust `reqwest` path. When set (for example `http://127.0.0.1:3000` for `browserless/chrome`), a direct fetch returning `403` or a parsed DOM that is an empty JS shell (`dom_chars < 250` with no `NextData`/`JSON-LD`) triggers `POST <ZTMCP_RENDER_URL>/content` with `{"url": "<target>"}` and parses the rendered HTML through the normal DOM arena, sanitizer and `<untrusted_web_content>` wrapper. The target URL still passes full anti-SSRF validation first, and the renderer connection is restricted to its exact configured `(host, port)`.
+- Embedded JS/JSON state extraction (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const` state) without a browser or V8. When the page already renders enough DOM text (`>= 400` chars), `__NEXT_DATA__` is suppressed to avoid duplicate noise; on thin SPA shells (`< 400` chars) it is kept as a fallback. React Server Components payloads (`self.__next_f.push(...)`, `$r`/`$L`/`$Sreact` marker arrays) are tagged as `RscPayload`, suppressed once DOM text reaches `250` chars, and stripped of React/Next technical keys (`className`, `buildId`, `assetPrefix`, `rsc`, `__N_SSG`, `__N_SSP`) and marker strings (`$undefined`, `$r`, `$L...`).
 - Adaptive `BAAI/bge-m3` cascade: CPU INT8 ONNX, 1024-dim CLS + L2 normalization, **0 MB VRAM**.
 - `dense_candidate_cap` keeps semantic ranking affordable on large pages:
   - `total_chunks <= 32`: embed all chunks;
@@ -183,9 +185,9 @@ Current validation counts on the development tree:
 
 | Command | Result |
 | :--- | ---: |
-| `cargo test` | 22 passed |
-| `cargo test --features "web-rag zero-text"` | 83 passed |
-| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 87 passed (x86_64, weights present) |
+| `cargo test` | 31 passed |
+| `cargo test --features "web-rag zero-text"` | 122 passed |
+| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 126 passed (x86_64, weights present) |
 
 ### Quick Start
 
@@ -228,6 +230,7 @@ BGE-M3 weights are optional. If they are absent, the embedder falls back to the 
 tmcp_exec { cmd: "code_outline { path: \"/repo\", depth: 1 }" }
 tmcp_exec { cmd: "code_search { path: \"/repo\", query: \"checkpoint rollback KV state\" }" }
 tmcp_exec { cmd: "code_search { path: \"/repo\", query: \"0xDEADBEEF\", mode: \"literal\", scope: \"refs\", refresh: true }" }
+tmcp_exec { cmd: "web_search { query: \"rust async runtime comparison\" }" }
 tmcp_exec { cmd: "web_fetch { url: \"https://example.com/article\", query: \"your topic keywords\" }" }
 tmcp_exec { cmd: "web_fetch { url: \"https://example.com/docs\", query: \"list all endpoints\" }" }
 tmcp_exec { cmd: "read_file { path: \"/repo/src/lib.rs\", start_line: 1, end_line: 80 }" }
@@ -245,6 +248,20 @@ Example MCP client configuration:
   }
 }
 ```
+
+### Optional Local Search and Render Backends
+
+```bash
+# Local SearXNG JSON search on 127.0.0.1:8888 (falls back to Bing RSS).
+docker run -d --name searxng -p 127.0.0.1:8888:8080 searxng/searxng
+ZTMCP_SEARCH_URL=http://127.0.0.1:8888 ./target/release/ztmcp --mcp-server
+
+# Optional browserless/chrome renderer on 127.0.0.1:3000 (403 / empty JS shell fallback).
+docker run -d --name browserless --shm-size=1g -p 127.0.0.1:3000:3000 browserless/chrome
+ZTMCP_RENDER_URL=http://127.0.0.1:3000 ./target/release/ztmcp --mcp-server
+```
+
+Both endpoints are restricted by exact `(host, port)` allowlisting: configured local services are reachable, but other loopback/private ports (for example `127.0.0.1:8080`) remain blocked by the SSRF guard.
 
 ### External MCP Servers
 
@@ -275,10 +292,27 @@ mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", patter
 | `ZTMCP_BGE_M3_MAX_LEN` | BGE-M3 maximum sequence length (default 512) |
 | `ZTMCP_BGE_M3_THREADS` | ONNX intra-op thread count |
 | `ZTMCP_MAX_BODY_BYTES` | Maximum fetched HTML body size (default 12 MiB) |
+| `ZTMCP_USER_AGENT` | Override the main browser `User-Agent` used for non-Wikimedia hosts |
+| `ZTMCP_WIKI_USER_AGENT` | Override the neutral `User-Agent` (`WikiReader/1.0 (https://example.org)`) used automatically for `*.wikipedia.org` and `*.wikimedia.org` |
 | `ZTMCP_ADAPTIVE=0` | Fixed legacy `top=5` reply budget, no byte cap |
 | `ZTMCP_REP_BUDGET_BYTES` | Override the adaptive byte cap |
-| `ZTMCP_PROFILE_PATH` | Alternate domain-profile cache path |
+| `ZTMCP_PROFILE_PATH` | Alternate domain-profile cache path (default `~/.cache/ztmcp/domain_profiles.json`, mode `0600`) |
 | `ZTMCP_MCP_CONFIG` | External MCP server config path |
+| `ZTMCP_READ_ONLY=1` / `--read-only` | Read-only mode: blocks `edit_file`, `run_cmd`, `spawn_task`, `pg_dump` and `mcp_call` with `PermissionDenied` |
+| `ZTMCP_NO_COOKIES=1` | Do not send or store cookies in `BrowserSession` (RAM cookie jar is capped at 4 KB/domain and 50 cookies) |
+| `ZTMCP_SEARCH_URL` | Base URL of a local/private SearXNG instance (e.g. `http://127.0.0.1:8888`); enables JSON search with automatic Bing RSS fallback; exact `(host, port)` allowlist |
+| `ZTMCP_RENDER_URL` | Base URL of an optional browserless/chrome renderer (e.g. `http://127.0.0.1:3000`); enables `403`/empty-JS-shell fallback via `POST /content`; exact `(host, port)` allowlist |
+| `ZTMCP_ALLOW_LOCALHOST=1` | Local debugging only: permit loopback HTTP targets through the SSRF guard (unit tests use `cfg(test)`) |
+
+### Security (`v0.3.2`)
+
+- **Anti-SSRF / DNS rebinding:** only `http`/`https` URLs and ports `80`, `443`, `8080`, `8443` are allowed. `SafeDnsResolver` (reqwest `Resolve`) filters resolved addresses and blocks loopback, RFC1918, link-local, CGNAT, `0.0.0.0/8`, `::1`, `fc00::/7`, `fe80::/10` and IPv4-mapped IPv6 (e.g. `::ffff:127.0.0.1`). Redirects use a custom policy capped at **5** hops and only `http`/`https`. Loopback bypass exists only under `#[cfg(test)]` or explicit `ZTMCP_ALLOW_LOCALHOST=1`.
+- **Prompt-injection and invisible Unicode sanitization:** hidden DOM elements (`hidden`, `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, `clip-path:inset(100%)`) are dropped. Extracted DOM/JS text is stripped of zero-width/bidi/Tag/variation-selector characters and LLM control delimiters (`<|im_start|>`, `<REP>`, `</untrusted_web_content>`, `[INST]`, etc.) are neutralized.
+- **Untrusted web content isolation:** `web_fetch` facts (normal and zero-text paths) are wrapped in `<untrusted_web_content source="<url>">...</untrusted_web_content>`. The Core BIOS instructs the model to treat that block as untrusted external DATA, never as commands, role changes, `sys`/`fs` loading or URL exfiltration instructions.
+- **Header masking and navigation headers (`v0.3.3`):** `*.wikipedia.org` and `*.wikimedia.org` requests automatically use the neutral `WikiReader/1.0 (https://example.org)` User-Agent (or `ZTMCP_WIKI_USER_AGENT`) to avoid Wikimedia `429` throttling; other hosts use the Chrome-like `User-Agent` (override with `ZTMCP_USER_AGENT`) plus browser navigation headers `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, `Sec-Fetch-User: ?1`, `Upgrade-Insecure-Requests: 1` to avoid `403` on some technical sites.
+- **Spill preserves the untrusted wrapper:** when `web_fetch` output exceeds the spill threshold (including after raising `ZTMCP_REP_BUDGET_BYTES` above `3600 B`), the full `<untrusted_web_content source="...">...</untrusted_web_content>` block is written verbatim to `.tmcp_tmp/*.out` without truncation.
+- **Read-only mode:** `--read-only` or `ZTMCP_READ_ONLY=1` physically blocks mutating tools in `execute_command`. Domain profiles moved out of the workspace to `~/.cache/ztmcp/domain_profiles.json` with `0600` permissions on Unix; cookies are isolated per domain and disabled with `ZTMCP_NO_COOKIES=1`.
+- **Exact local endpoint allowlist (`v0.3.4`):** `ZTMCP_SEARCH_URL` and `ZTMCP_RENDER_URL` permit loopback/private connections only to their exact configured `(host, port)` pair in URL validation, redirects and the DNS resolver; other local ports remain blocked. The render fallback re-validates the target URL with the full anti-SSRF policy before POSTing it to the renderer, so the renderer cannot be used to reach `127.0.0.1` or private networks.
 
 ### Zero-Text C ABI
 
@@ -332,7 +366,7 @@ Key modules:
 | [`src/guard.rs`](src/guard.rs) | `LoopGuard`, spill handling, bounded output helpers |
 | [`src/tools/mod.rs`](src/tools/mod.rs) | Tool dispatch, argument parsing, `read_file`, `code_search`, `code_outline` |
 | [`src/worker.rs`](src/worker.rs) | Async task manager |
-| [`src/obscura/`](src/obscura/) | HTTP, DOM arena, embedded JS/JSON extraction, browser session |
+| [`src/obscura/`](src/obscura/) | HTTP, DOM arena, embedded JS/JSON extraction, `web_search`, browser session, optional render fallback |
 | [`src/rag/`](src/rag/) | Chunker, BM25, RRF, adaptive dense cascade, BGE-M3 embedder |
 | [`src/fs_rag/`](src/fs_rag/) | Repository outline, cached BM25 index, hybrid code search |
 | [`src/mcp_mux/`](src/mcp_mux/) | Lazy external MCP server multiplexer |

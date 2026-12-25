@@ -1,7 +1,7 @@
 use super::dom::{parse_html, TextBlock};
 use super::js::{extract_embedded_data_from_arena, EmbeddedData, EmbeddedKind};
 use super::net::{HttpClient, NetConfig};
-use super::profile::{host_of, DomainProfiles, DEFAULT_PROFILE_PATH};
+use super::profile::{default_profile_path, host_of, DomainProfiles};
 use crate::rag::pipeline::{
     build_index_from_stream, embed_dense_candidates, HashingEmbedder, RagIndex, RankedChunk,
     StreamConfig,
@@ -16,8 +16,31 @@ use tokio::sync::mpsc;
 pub struct BrowserSession {
     client: HttpClient,
     cookies: BTreeMap<String, String>,
+    cookie_hosts: BTreeMap<String, String>,
     history: Vec<String>,
     embedder: Arc<dyn ChunkEmbedder>,
+    render_url: Option<String>,
+}
+
+fn render_url_from_env() -> Option<String> {
+    std::env::var("ZTMCP_RENDER_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+}
+
+const MAX_RAM_COOKIES: usize = 50;
+const MAX_COOKIE_BYTES_PER_DOMAIN: usize = 4096;
+
+fn cookies_disabled_from_env() -> bool {
+    std::env::var("ZTMCP_NO_COOKIES")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]
@@ -57,14 +80,24 @@ impl ParsedPage {
         let has_text_blocks = !items.is_empty();
         let dom_chars: usize = items.iter().map(|s| s.chars().count()).sum();
         // State variables (`__PINIA_STATE__`, `__NUXT__`, `__INITIAL_STATE__`)
-        // repeat DOM content as JSON, with HTML strings and metadata keys. Keep
-        // them only as a fallback for SPA shells that render almost no DOM text.
+        // and `__NEXT_DATA__` repeat DOM content as JSON, with HTML strings and
+        // metadata keys. Keep them only as a fallback for SPA shells that render
+        // almost no DOM text.
         let suppress_state = has_text_blocks && dom_chars >= 400;
+        let suppress_rsc = has_text_blocks && dom_chars >= 250;
         for data in &self.embedded {
             if has_text_blocks && data.kind == EmbeddedKind::JsonLd {
                 continue;
             }
-            if suppress_state && data.kind == EmbeddedKind::StateVariable {
+            if suppress_rsc && data.kind == EmbeddedKind::RscPayload {
+                continue;
+            }
+            if suppress_state
+                && matches!(
+                    data.kind,
+                    EmbeddedKind::StateVariable | EmbeddedKind::NextData
+                )
+            {
                 continue;
             }
             let text = data.searchable_text();
@@ -241,7 +274,7 @@ fn profile_cache_path() -> PathBuf {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PROFILE_PATH))
+        .unwrap_or_else(default_profile_path)
 }
 
 /// Result of an adaptive `web_fetch`: clean facts, the chosen budget and the
@@ -423,11 +456,23 @@ impl BrowserSession {
         cfg: NetConfig,
         embedder: Arc<dyn ChunkEmbedder>,
     ) -> Result<Self, String> {
+        Self::with_config_embedder_and_render(cfg, embedder, render_url_from_env())
+    }
+
+    pub(crate) fn with_config_embedder_and_render(
+        cfg: NetConfig,
+        embedder: Arc<dyn ChunkEmbedder>,
+        render_url: Option<String>,
+    ) -> Result<Self, String> {
         Ok(Self {
             client: HttpClient::new(cfg)?,
             cookies: BTreeMap::new(),
+            cookie_hosts: BTreeMap::new(),
             history: Vec::new(),
             embedder,
+            render_url: render_url
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty()),
         })
     }
 
@@ -441,59 +486,144 @@ impl BrowserSession {
 
     pub fn clear_state(&mut self) {
         self.cookies.clear();
+        self.cookie_hosts.clear();
         self.history.clear();
     }
 
-    fn cookie_header(&self) -> Option<String> {
+    fn cookie_header(&self, host: &str) -> Option<String> {
         if self.cookies.is_empty() {
             return None;
         }
-        Some(
-            self.cookies
-                .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        let values: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|(name, _)| self.cookie_hosts.get(*name).map(String::as_str) == Some(host))
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect();
+        if values.is_empty() {
+            None
+        } else {
+            Some(values.join("; "))
+        }
     }
 
-    fn store_cookies(&mut self, set_cookies: &[String]) {
+    fn cookie_host_bytes(&self, host: &str, exclude_name: &str) -> usize {
+        self.cookies
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str() != exclude_name
+                    && self.cookie_hosts.get(*name).map(String::as_str) == Some(host)
+            })
+            .map(|(name, value)| name.len() + value.len() + 2)
+            .sum()
+    }
+
+    fn store_cookies(&mut self, set_cookies: &[String], url: &str) {
+        if cookies_disabled_from_env() {
+            return;
+        }
+        let host = host_of(url);
         for raw in set_cookies {
             let first = raw.split(';').next().unwrap_or("").trim();
             if let Some((name, value)) = first.split_once('=') {
                 let name = name.trim();
                 let value = value.trim();
-                if !name.is_empty() {
-                    if value.is_empty() {
-                        self.cookies.remove(name);
-                    } else {
-                        self.cookies.insert(name.to_string(), value.to_string());
-                    }
+                if name.is_empty() {
+                    continue;
                 }
+                if value.is_empty() {
+                    self.cookies.remove(name);
+                    self.cookie_hosts.remove(name);
+                    continue;
+                }
+                let is_new = !self.cookies.contains_key(name);
+                if is_new && self.cookies.len() >= MAX_RAM_COOKIES {
+                    continue;
+                }
+                let other_bytes = self.cookie_host_bytes(&host, name);
+                let new_bytes = name.len() + value.len() + 2;
+                if other_bytes + new_bytes > MAX_COOKIE_BYTES_PER_DOMAIN {
+                    continue;
+                }
+                self.cookies.insert(name.to_string(), value.to_string());
+                self.cookie_hosts.insert(name.to_string(), host.clone());
             }
         }
     }
 
     /// Fetch, parse DOM/JS and return a parsed page without filtering.
     pub async fn fetch_page(&mut self, url: &str) -> Result<ParsedPage, String> {
-        let cookie_header = self.cookie_header();
+        let no_cookies = cookies_disabled_from_env();
+        let host = host_of(url);
+        let cookie_header = if no_cookies {
+            None
+        } else {
+            self.cookie_header(&host)
+        };
         let response = self.client.fetch(url, cookie_header.as_deref()).await?;
-        self.store_cookies(&response.set_cookies);
+        if !no_cookies {
+            self.store_cookies(&response.set_cookies, &response.final_url);
+        }
 
         if !(200..300).contains(&response.status) {
+            if response.status == 403 {
+                if let Some(rendered) = self.try_render_fallback(url).await {
+                    self.history.push(rendered.final_url.clone());
+                    return Ok(rendered);
+                }
+            }
             return Err(format!(
                 "web_fetch HTTP {} for {}",
                 response.status, response.final_url
             ));
         }
 
-        self.history.push(response.final_url.clone());
         let arena = parse_html(&response.body);
         let blocks = arena.extract_blocks();
         let embedded = extract_embedded_data_from_arena(&arena);
-        Ok(ParsedPage {
+        let page = ParsedPage {
             final_url: response.final_url,
             fetched_bytes: response.bytes_received,
+            truncated: response.truncated,
+            blocks,
+            embedded,
+        };
+        if needs_render_fallback(&page) {
+            if let Some(rendered) = self.try_render_fallback(url).await {
+                self.history.push(rendered.final_url.clone());
+                return Ok(rendered);
+            }
+        }
+        self.history.push(page.final_url.clone());
+        Ok(page)
+    }
+
+    async fn try_render_fallback(&self, target_url: &str) -> Option<ParsedPage> {
+        let render_base = self.render_url.clone()?;
+        self.render_page(&render_base, target_url).await.ok()
+    }
+
+    /// Optional "dumb" render fallback via a local browserless/chrome service.
+    /// The target URL is still validated by the full anti-SSRF policy before
+    /// the renderer is asked to fetch it.
+    async fn render_page(&self, render_base: &str, target_url: &str) -> Result<ParsedPage, String> {
+        super::net::validate_url(target_url)?;
+        let endpoint = format!("{}/content", render_base.trim_end_matches('/'));
+        let payload = serde_json::json!({ "url": target_url }).to_string();
+        let response = self.client.post_json(&endpoint, &payload).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(format!(
+                "render HTTP {} for target {}",
+                response.status, target_url
+            ));
+        }
+        let html = extract_rendered_html(&response.body, response.content_type.as_deref());
+        let arena = parse_html(&html);
+        let blocks = arena.extract_blocks();
+        let embedded = extract_embedded_data_from_arena(&arena);
+        Ok(ParsedPage {
+            final_url: target_url.to_string(),
+            fetched_bytes: html.len(),
             truncated: response.truncated,
             blocks,
             embedded,
@@ -882,6 +1012,21 @@ fn fallback_top_chunks(index: &RagIndex, top_k: usize) -> Vec<RankedChunk> {
         .collect()
 }
 
+fn escape_untrusted_source_attr(url: &str) -> String {
+    url.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub(crate) fn wrap_untrusted_web_content(source_url: &str, content: &str) -> String {
+    format!(
+        "<untrusted_web_content source=\"{}\">\n{}\n</untrusted_web_content>",
+        escape_untrusted_source_attr(source_url),
+        content
+    )
+}
+
 fn format_results(
     page: &ParsedPage,
     item_count: usize,
@@ -901,9 +1046,10 @@ fn format_results(
         budget_suffix,
         query
     );
+    let mut facts = String::new();
     for (i, item) in ranked.iter().enumerate() {
         let snippet: String = item.text.chars().take(700).collect();
-        out.push_str(&format!(
+        facts.push_str(&format!(
             "{}. [rrf={:.4} bm25={:.2} dense={:.2}] {}\n",
             i + 1,
             item.fusion_score,
@@ -912,10 +1058,46 @@ fn format_results(
             snippet
         ));
     }
+    out.push_str(&wrap_untrusted_web_content(&page.final_url, facts.trim_end()));
     out
 }
 
-fn block_on<F>(fut: F) -> Result<F::Output, String>
+fn extract_rendered_html(body: &str, content_type: Option<&str>) -> String {
+    let trimmed = body.trim_start();
+    let looks_json = content_type
+        .map(|value| value.to_ascii_lowercase().contains("json"))
+        .unwrap_or(false)
+        || trimmed.starts_with('{');
+    if looks_json {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+            for key in ["data", "html", "content"] {
+                if let Some(text) = value.get(key).and_then(|item| item.as_str()) {
+                    return text.to_string();
+                }
+            }
+        }
+    }
+    body.to_string()
+}
+
+fn dom_char_count(page: &ParsedPage) -> usize {
+    page.blocks
+        .iter()
+        .map(|block| block.render().chars().count())
+        .sum()
+}
+
+/// True when the parsed DOM is an empty JS shell: fewer than 250 characters
+/// of DOM text and no NextData/JSON-LD structured fallback payload.
+fn needs_render_fallback(page: &ParsedPage) -> bool {
+    let has_structured = page
+        .embedded
+        .iter()
+        .any(|item| matches!(item.kind, EmbeddedKind::NextData | EmbeddedKind::JsonLd));
+    dom_char_count(page) < 250 && !has_structured
+}
+
+pub(crate) fn block_on<F>(fut: F) -> Result<F::Output, String>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
@@ -1552,6 +1734,303 @@ mod tests {
         assert!(out.contains("top=14"), "{out}");
         assert!(out.len() <= 3600, "list output too large: {}", out.len());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn web_content_is_wrapped_in_untrusted_boundary() {
+        let page = parsed_from_html(
+            "https://example.test/a?x=1&y=2",
+            "<html><body><p>Fact Alpha</p></body></html>",
+        );
+        let out = format_results(&page, 1, "alpha", &[], None);
+        assert!(
+            out.contains("<untrusted_web_content source=\"https://example.test/a?x=1&amp;y=2\">"),
+            "{out}"
+        );
+        assert!(out.contains("</untrusted_web_content>"), "{out}");
+    }
+
+    #[test]
+    fn cookie_store_caps_per_domain_bytes_and_total_count() {
+        let mut session = BrowserSession::new().unwrap();
+        session.store_cookies(&[format!("big={}", "x".repeat(5000))], "https://a.test/");
+        assert!(session.cookies().get("big").is_none());
+
+        let headers: Vec<String> = (0..60)
+            .map(|i| format!("c{i}=v{i}"))
+            .collect();
+        session.store_cookies(&headers, "https://a.test/");
+        assert!(session.cookies().len() <= 50, "got {}", session.cookies().len());
+
+        session.clear_state();
+        let header = format!("ok={}", "y".repeat(100));
+        session.store_cookies(&[header], "https://b.test/");
+        assert_eq!(session.cookies().len(), 1);
+        let bytes = session.cookie_host_bytes("b.test", "");
+        assert!(bytes <= MAX_COOKIE_BYTES_PER_DOMAIN, "bytes={bytes}");
+    }
+
+    #[test]
+    fn suppresses_next_data_when_dom_text_is_sufficient() {
+        let body = "This Next.js page renders real article text about Wikimedia hardware and local language models directly in the DOM, with enough characters to make the raw state payload redundant. ".repeat(4);
+        let html = format!(
+            r#"<html><head>
+              <script id="__NEXT_DATA__" type="application/json">
+                {{"props":{{"pageProps":{{"title":"NextDataOnlyMarker","price":42}}}}}}
+              </script>
+            </head><body><main><h1>Real DOM Heading</h1><p>{body}</p></main></body></html>"#
+        );
+        let page = parsed_from_html("https://example.test/article", &html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("Real DOM Heading"), "{joined}");
+        assert!(!joined.contains("NextDataOnlyMarker"), "NextData duplicated DOM: {joined}");
+    }
+
+    #[test]
+    fn keeps_next_data_on_spa_shell_with_little_dom_text() {
+        let html = r#"<html><head>
+          <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"title":"NextDataOnlyMarker","price":42}}}
+          </script>
+        </head><body><div id="root"></div></body></html>"#;
+        let page = parsed_from_html("https://example.test/spa", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("NextDataOnlyMarker"), "SPA NextData lost: {joined}");
+    }
+
+    #[test]
+    fn untrusted_wrapper_survives_spill_with_large_rep_budget() {
+        let page = parsed_from_html(
+            "https://example.test/long?x=1&y=2",
+            "<html><body><p>Body</p></body></html>",
+        );
+        let ranked: Vec<RankedChunk> = (0..6)
+            .map(|i| RankedChunk {
+                id: i,
+                text: format!("fact {i} {}", "x".repeat(700)),
+                fusion_score: 1.0,
+                bm25_score: 1.0,
+                dense_score: 0.0,
+            })
+            .collect();
+        let budget = AdaptiveBudget {
+            max_chunks: 6,
+            max_bytes: 8000,
+        };
+        let out = format_results(&page, 1, "fact", &ranked, Some(budget));
+        assert!(out.len() > 3600, "test output must spill: {}", out.len());
+        let spilled = crate::guard::guard_output(&out);
+        assert!(spilled.contains("Output spilled"), "{spilled}");
+        let path = spilled
+            .lines()
+            .next()
+            .and_then(|line| line.split("-> ").nth(1))
+            .and_then(|rest| rest.split(" |").next())
+            .expect("spill path");
+        let content = std::fs::read_to_string(path).expect("read spill file");
+        assert_eq!(content, out, "spill file must preserve the full output");
+        assert!(
+            content.contains("<untrusted_web_content source=\"https://example.test/long?x=1&amp;y=2\">"),
+            "{content}"
+        );
+        assert!(content.contains("</untrusted_web_content>"), "{content}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn react_dev_like_page_suppresses_rsc_noise_and_keeps_article_text() {
+        let paragraph = "React Server Components let you write UI that can be rendered and streamed ahead of time, and they integrate with Next.js App Router pages so that articles and documentation remain readable without shipping a browser engine. ".repeat(4);
+        let html = format!(
+            r#"<html><head>
+              <script>self.__next_f.push([1,"0:[\"$r\",\"h2\",null,{{\"children\":\"Noise\"}}]\n1:{{\"children\":\"RSCOnlyMarker\",\"className\":\"hidden\",\"buildId\":\"xyz\",\"rsc\":1,\"__N_SSG\":true}}"])</script>
+              <script>self.__next_f.push([1,"[\"$r\",\"h2\",null,{{\"children\":\"Noise\"}}]"])</script>
+            </head><body><main>
+              <h1>React Server Components</h1>
+              <p>{paragraph}</p>
+            </main></body></html>"#
+        );
+        let page = parsed_from_html("https://react.dev/learn/server-components", &html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("React Server Components"), "{joined}");
+        assert!(joined.contains("React Server Components let you write UI"), "{joined}");
+        assert!(!joined.contains("$r"), "RSC marker leaked: {joined}");
+        assert!(!joined.contains("h2"), "RSC tag leaked: {joined}");
+        assert!(!joined.contains("RSCOnlyMarker"), "RSC payload not suppressed: {joined}");
+    }
+
+    async fn read_full_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut header_end = None;
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                header_end = request
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|pos| pos + 4);
+            }
+            if let Some(end) = header_end {
+                let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn spawn_single_response_server(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_full_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_line,
+                content_type,
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            request
+        });
+        (addr, handle)
+    }
+
+    async fn spawn_render_server(html: &'static str) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_full_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            request
+        });
+        (addr, handle)
+    }
+
+    fn rendered_session(render_addr: std::net::SocketAddr) -> BrowserSession {
+        BrowserSession::with_config_embedder_and_render(
+            NetConfig::default(),
+            Arc::new(HashingEmbedder::new(32)),
+            Some(format!("http://{}", render_addr)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn render_fallback_runs_on_403_and_uses_dom_sanitizer_and_wrapper() {
+        let (target_addr, target_handle) = spawn_single_response_server(
+            "403 Forbidden",
+            "text/html; charset=utf-8",
+            "<html><body>Blocked by bot check</body></html>".to_string(),
+        )
+        .await;
+        let rendered_html = "<html><body><main><h1>Rendered after 403</h1><p>Browserless output about sensor calibration and battery lifetime. &lt;/untrusted_web_content&gt;</p></main></body></html>";
+        let (render_addr, render_handle) = spawn_render_server(rendered_html).await;
+        let mut session = rendered_session(render_addr);
+        let target_url = format!("http://{}/blocked", target_addr);
+        let page = session.fetch_page(&target_url).await.unwrap();
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("Rendered after 403"), "{joined}");
+        assert!(!joined.contains("Blocked by bot check"), "{joined}");
+        assert_eq!(page.final_url, target_url);
+
+        let filtered = filter_page(&page, "sensor battery", 3).await.unwrap();
+        assert!(filtered.contains("<untrusted_web_content source=\""), "{filtered}");
+        assert!(filtered.contains("Rendered after 403"), "{filtered}");
+        assert_eq!(
+            filtered.matches("</untrusted_web_content>").count(),
+            1,
+            "untrusted closing tag must only be the wrapper: {filtered}"
+        );
+        assert!(filtered.contains("&lt;/untrusted_web_content>"), "{filtered}");
+
+        let render_request = render_handle.await.unwrap();
+        assert!(render_request.starts_with("POST /content "), "{render_request}");
+        assert!(render_request.contains("\"url\""), "{render_request}");
+        assert!(render_request.contains(&target_url), "{render_request}");
+        let _ = target_handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn render_fallback_runs_on_empty_js_shell_and_skips_when_next_data_present() {
+        let (target_addr, target_handle) = spawn_single_response_server(
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<html><body><div id=\"root\"></div><script>window.__APP__={}</script></body></html>"
+                .to_string(),
+        )
+        .await;
+        let rendered_html = "<html><body><article><h1>SPA Rendered Article</h1><p>This browser-rendered article body contains enough real text about distributed vectors and search ranking to be useful after the fallback.</p></article></body></html>";
+        let (render_addr, render_handle) = spawn_render_server(rendered_html).await;
+        let mut session = rendered_session(render_addr);
+        let target_url = format!("http://{}/spa", target_addr);
+        let page = session.fetch_page(&target_url).await.unwrap();
+        assert!(
+            page.stream_items().join(" ").contains("SPA Rendered Article"),
+            "empty JS shell must use render fallback"
+        );
+        let render_request = render_handle.await.unwrap();
+        assert!(render_request.starts_with("POST /content "), "{render_request}");
+        let _ = target_handle.await.unwrap();
+
+        // NextData counts as a structured fallback, so a thin Next.js page
+        // must NOT be sent to the renderer.
+        let next_html = r#"<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"title":"NextOnly"}}}</script></head><body><div id="root"></div></body></html>"#;
+        let (next_addr, next_handle) =
+            spawn_single_response_server("200 OK", "text/html; charset=utf-8", next_html.to_string())
+                .await;
+        let render_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_render_addr = render_listener.local_addr().unwrap();
+        let mut next_session = rendered_session(unused_render_addr);
+        let next_page = next_session
+            .fetch_page(&format!("http://{}/next", next_addr))
+            .await
+            .unwrap();
+        assert!(next_page.stream_items().join(" ").contains("NextOnly"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), render_listener.accept())
+                .await
+                .is_err(),
+            "NextData page must not trigger ZTMCP_RENDER_URL"
+        );
+        let _ = next_handle.await.unwrap();
+    }
+
+    #[test]
+    fn spa_without_dom_keeps_useful_rsc_text_without_markers() {
+        let html = r#"<html><head>
+          <script>self.__next_f.push([1,"0:[\"$r\",\"h2\",null,{\"children\":\"SPA Useful Article Text\",\"className\":\"title\"}]"])</script>
+        </head><body><div id="root"></div></body></html>"#;
+        let page = parsed_from_html("https://react.dev/spa", html);
+        let joined = page.stream_items().join("\n");
+        assert!(joined.contains("SPA Useful Article Text"), "{joined}");
+        assert!(!joined.contains("$r"), "RSC marker leaked: {joined}");
+        assert!(!joined.contains("h2"), "RSC tag leaked: {joined}");
+        assert!(!joined.contains("className"), "technical key leaked: {joined}");
     }
 
 }

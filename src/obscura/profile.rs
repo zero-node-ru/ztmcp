@@ -1,15 +1,23 @@
 //! Lightweight per-host statistics ("reverse cookies"): remember how heavy a
 //! domain usually is so the next fetch can pick a larger rep budget up front.
 //!
-//! Stored as JSON in `.tmcp_tmp/domain_profiles.json` (override with
-//! `ZTMCP_PROFILE_PATH`).
+//! Stored as JSON in `~/.cache/ztmcp/domain_profiles.json` with `0600`
+//! permissions on Unix (override with `ZTMCP_PROFILE_PATH`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub const DEFAULT_PROFILE_PATH: &str = ".tmcp_tmp/domain_profiles.json";
+pub const DEFAULT_PROFILE_PATH: &str = ".cache/ztmcp/domain_profiles.json";
+/// Resolve the default profile cache path under `$HOME`.
+pub fn default_profile_path() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home).join(DEFAULT_PROFILE_PATH),
+        _ => PathBuf::from(DEFAULT_PROFILE_PATH),
+    }
+}
+
 pub const LARGE_BLOCK_THRESHOLD: usize = 60;
 pub const LARGE_BYTES_THRESHOLD: usize = 150_000;
 
@@ -67,7 +75,26 @@ impl DomainProfiles {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("profile serialize: {}", e))?;
-        fs::write(path, json).map_err(|e| format!("profile write {}: {}", path.display(), e))
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("profile open {}: {}", path.display(), e))?;
+            file.write_all(json.as_bytes())
+                .map_err(|e| format!("profile write {}: {}", path.display(), e))?;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(path, json).map_err(|e| format!("profile write {}: {}", path.display(), e))
+        }
     }
 
     pub fn get(&self, host: &str) -> Option<&DomainProfile> {
@@ -195,4 +222,28 @@ mod tests {
         assert_eq!(host_of("http://user:pw@127.0.0.2:8080/x"), "127.0.0.2");
         assert_eq!(host_of("http://[::1]:9000/"), "::1");
     }
+    #[test]
+    fn default_profile_path_uses_home_cache_directory() {
+        let path = default_profile_path();
+        assert!(
+            path.ends_with(".cache/ztmcp/domain_profiles.json"),
+            "unexpected default profile path: {}",
+            path.display()
+        );
+        assert!(!path.to_string_lossy().contains(".tmcp_tmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_save_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("perms");
+        let mut profiles = DomainProfiles::default();
+        profiles.record("example.com", 1000, 2, 5, 1500);
+        profiles.save(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "domain_profiles.json must be 0600, got {mode:o}");
+        let _ = fs::remove_file(&path);
+    }
+
 }

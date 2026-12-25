@@ -681,6 +681,7 @@ pub(crate) fn run_live_web_fetch_zero_text_impl(
         .last_budget_label()
         .map(|label| format!(", budget={}", label))
         .unwrap_or_default();
+    let wrapped_facts = crate::obscura::browser::wrap_untrusted_web_content(url, &facts);
     let text = format!(
         "web_fetch_zt {} (discarded_u32={}, fact_u32={}, ring_u32={}{}) query=\"{}\":\n{}",
         url,
@@ -689,7 +690,7 @@ pub(crate) fn run_live_web_fetch_zero_text_impl(
         telemetry.ring_u32,
         budget_marker,
         query,
-        facts
+        wrapped_facts
     );
     Ok((text, telemetry))
 }

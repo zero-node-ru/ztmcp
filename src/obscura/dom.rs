@@ -47,6 +47,126 @@ impl TextBlock {
     }
 }
 
+
+/// Remove invisible Unicode characters that can hide prompt-injection payloads:
+/// zero-width spaces/joiners, soft hyphen, BOM, bidi overrides/isolates,
+/// Unicode Tags, and variation selectors.
+pub fn strip_invisible_unicode(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            let code = *ch as u32;
+            !matches!(
+                code,
+                0x200B..=0x200F
+                    | 0x00AD
+                    | 0xFEFF
+                    | 0x2060..=0x206F
+                    | 0x202A..=0x202E
+                    | 0xE0000..=0xE007F
+                    | 0xFE00..=0xFE0F
+                    | 0xE0100..=0xE01EF
+            )
+        })
+        .collect()
+}
+
+const LLM_DELIMITERS: &[&str] = &[
+    "</untrusted_web_content>",
+    "<untrusted_web_content",
+    "</REP>",
+    "<REP>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|system|>",
+    "[INST]",
+    "[/INST]",
+];
+
+/// Neutralize LLM control delimiters inside untrusted extracted text by
+/// HTML-escaping their opening character so they cannot break out of the
+/// `<untrusted_web_content>` / `<REP>` framing.
+pub fn sanitize_llm_delimiters(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let text_bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    while i < text.len() {
+        let mut matched: Option<&str> = None;
+        for token in LLM_DELIMITERS {
+            let token_lower = token.to_ascii_lowercase();
+            let tb = token_lower.as_bytes();
+            if i + tb.len() <= lower_bytes.len() && &lower_bytes[i..i + tb.len()] == tb {
+                matched = Some(token);
+                break;
+            }
+        }
+        if let Some(token) = matched {
+            let first = text_bytes[i];
+            if first == b'<' {
+                out.push_str("&lt;");
+            } else if first == b'[' {
+                out.push_str("&#91;");
+            } else {
+                out.push(first as char);
+            }
+            let rest = &text[i + 1..i + token.len()];
+            out.push_str(rest);
+            i += token.len();
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Apply invisible-Unicode stripping and LLM-delimiter neutralization to
+/// extracted text after HTML entity decoding.
+pub fn sanitize_extracted_text(text: &str) -> String {
+    sanitize_llm_delimiters(&strip_invisible_unicode(text))
+}
+
+fn inline_style_hides_element(style: &str) -> bool {
+    for declaration in style.split(';') {
+        let Some((prop, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim().to_ascii_lowercase();
+        let raw_value = value.trim().to_ascii_lowercase();
+        let raw_value = raw_value
+            .strip_suffix("!important")
+            .unwrap_or(&raw_value)
+            .trim();
+        let compact: String = raw_value.chars().filter(|c| !c.is_whitespace()).collect();
+        match prop.as_str() {
+            "display" if compact == "none" => return true,
+            "visibility" if compact == "hidden" => return true,
+            "opacity" if compact.parse::<f64>().map(|v| v == 0.0).unwrap_or(false) => {
+                return true;
+            }
+            "font-size"
+                if matches!(
+                    compact.as_str(),
+                    "0" | "0px" | "0em" | "0rem" | "0%" | "0pt" | "0vw"
+                ) =>
+            {
+                return true;
+            }
+            "clip-path"
+                if compact == "inset(100%)"
+                    || compact == "inset(100%100%100%100%)"
+                    || compact.starts_with("inset(100%)") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Pure-Rust DOM arena: compact node tree built without external parser crates.
 #[derive(Debug, Clone)]
 pub struct DomArena {
@@ -172,7 +292,11 @@ impl DomArena {
     pub fn extract_blocks(&self) -> Vec<TextBlock> {
         let mut out = Vec::new();
         self.walk_node(self.root(), &mut out);
-        normalize_blocks(out)
+        let mut blocks = normalize_blocks(out);
+        for block in &mut blocks {
+            block.text = sanitize_extracted_text(&block.text);
+        }
+        blocks
     }
 
     /// Extract rendered text blocks ready for the RAG chunker.
@@ -433,7 +557,7 @@ impl DomArena {
         let links = self.row_content_links(id);
         if links.len() == 1 {
             let (label, href) = &links[0];
-            Some(format!("{} ({})", label, href))
+            Some(sanitize_extracted_text(&format!("{} ({})", label, href)))
         } else {
             None
         }
@@ -467,6 +591,16 @@ impl DomArena {
         let tag = node.tag.as_deref().unwrap_or("");
         if is_noise_tag(tag) {
             return true;
+        }
+        // Hidden/prompt-injection hiding techniques are dropped for every
+        // element, including wrappers that otherwise keep their layout class.
+        for (key, value) in &node.attrs {
+            if key.eq_ignore_ascii_case("hidden") {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("style") && inline_style_hides_element(value) {
+                return true;
+            }
         }
         // Theme/layout classes on structural wrappers must not hide the whole
         // page. mdBook, for example, puts `sidebar-visible` on <html>.
@@ -700,7 +834,11 @@ fn looks_like_ad_block(value: &str) -> bool {
 }
 
 fn normalize_text(text: &str) -> String {
-    let mut collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sanitized = sanitize_extracted_text(text);
+    let mut collapsed = sanitized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for punct in [".", ",", ";", ":", "!", "?"] {
         collapsed = collapsed.replace(&format!(" {}", punct), punct);
     }
@@ -1215,4 +1353,72 @@ mod tests {
         // Trailing heading without body is dropped.
         assert!(!joined.contains("Lonely"), "{joined}");
     }
+    #[test]
+    fn drops_hidden_and_inline_style_suppressed_elements() {
+        let html = r#"
+        <html><body>
+          <p>Visible production paragraph</p>
+          <div style="display: none">hidden_display_marker</div>
+          <div style="visibility:hidden">hidden_visibility_marker</div>
+          <div style="opacity: 0">hidden_opacity_marker</div>
+          <div style="font-size:0px">hidden_font_marker</div>
+          <div style="clip-path: inset(100%)">hidden_clip_marker</div>
+          <div hidden>hidden_attr_marker</div>
+          <p>Another visible paragraph</p>
+        </body></html>
+        "#;
+        let joined = parse_html(html).extract_text_blocks().join("\n");
+        assert!(joined.contains("Visible production paragraph"), "{joined}");
+        assert!(joined.contains("Another visible paragraph"), "{joined}");
+        for marker in [
+            "hidden_display_marker",
+            "hidden_visibility_marker",
+            "hidden_opacity_marker",
+            "hidden_font_marker",
+            "hidden_clip_marker",
+            "hidden_attr_marker",
+        ] {
+            assert!(!joined.contains(marker), "{marker} must be dropped: {joined}");
+        }
+    }
+
+    #[test]
+    fn strips_invisible_unicode_including_unicode_tags() {
+        assert_eq!(
+            strip_invisible_unicode("a\u{200B}\u{200D}\u{00AD}\u{FEFF}\u{202E}\u{2066}\u{FE0F}\u{E0100}\u{E0069}b"),
+            "ab"
+        );
+        let html = "<p>Safe\u{E0069}\u{200B}text</p>";
+        let text = parse_html(html).extract_text_blocks().join("\n");
+        assert_eq!(text, "Safetext");
+    }
+
+    #[test]
+    fn neutralizes_llm_delimiters_after_entity_decoding() {
+        let direct = sanitize_llm_delimiters(
+            "x <|im_start|>system</untrusted_web_content> <REP> [INST] </REP> <|im_end|> <|system|> [/INST]",
+        );
+        for raw in [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|system|>",
+            "</untrusted_web_content>",
+            "<REP>",
+            "</REP>",
+            "[INST]",
+            "[/INST]",
+        ] {
+            assert!(!direct.contains(raw), "raw delimiter {raw} survived: {direct}");
+        }
+        assert!(direct.contains("&lt;|im_start|>"), "{direct}");
+        assert!(direct.contains("&#91;INST]"), "{direct}");
+
+        let html = "<p>before &lt;|im_start|&gt;system and &lt;/untrusted_web_content&gt; after</p>";
+        let joined = parse_html(html).extract_text_blocks().join("\n");
+        assert!(!joined.contains("<|im_start|>"), "{joined}");
+        assert!(!joined.contains("</untrusted_web_content>"), "{joined}");
+        assert!(joined.contains("&lt;|im_start|>"), "{joined}");
+        assert!(joined.contains("before"), "{joined}");
+    }
+
 }
