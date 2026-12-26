@@ -47,7 +47,7 @@ The model emits concise XML-like control blocks instead of JSON objects:
   2. Semantic/prefix repetition blocking.
   3. Sliding-window oscillation detection (`A -> B -> A -> B`).
   4. Hard circuit breaker on consecutive tool failures (blocks one turn, then resets so the session can recover).
-- **Context Overflow Protection (`> 3.6 KB` Guard):** Any tool output exceeding 3600 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + absolute path so the model can inspect slices via `read_file` without blowing up the context window. `read_file` caps its own response (~3 KB) and appends a `continue with start_line:` hint instead of recursively spilling; the argument parser accepts quoted and unquoted scalar fields.
+- **Context Overflow Protection (`> 4.2 KB` Guard):** Any tool output exceeding 4200 bytes is automatically flushed to `.tmcp_tmp/<uuid>.out`, returning only a concise head/tail preview + absolute path so the model can inspect slices via `read_file` without blowing up the context window. `read_file` caps its own response (~3 KB) and appends a `continue with start_line:` hint instead of recursively spilling; the argument parser accepts quoted and unquoted scalar fields.
 - **Async Background Task Queue (`tokio`):** Long-running commands (`cargo build`, test suites, crawlers) run asynchronously via `spawn_task` and are polled via `task_status` without blocking the agent loop.
 - **Safe Data Operations:** Dedicated primitives like `pg_dump` stream database exports directly to disk rather than dumping megabytes of SQL into LLM context.
 
@@ -80,13 +80,55 @@ To prevent intermediate tool schemas, raw search queries, and rejected noise fro
   1. **DOM Arena Traversal:** Extracts clean text nodes directly from the DOM arena without intermediate string allocations.
   2. **Adaptive Micro-Batched Embedding:** Streams chunks into a lazy-loaded ONNX embedder (`bge-m3`), but embeds only a floating candidate budget (`<=32` all; otherwise `(32 + total/10).clamp(40, 96)` with the first 8 lead/infobox chunks always kept and the rest chosen by BM25 plus a positional bonus). Non-candidates remain in RRF via BM25.
   3. **Hybrid Scoring (SIMD + BM25 RRF):** Ranks chunks via dot-product similarity fused with BM25 Reciprocal Rank Fusion, discarding irrelevant web noise in RAM before any tokens reach the LLM.
-  4. **In-RAM Page Cache:** An 8-entry LRU (`OnceLock<Mutex<...>>`, TTL 300 s) stores parsed pages and computed chunk embeddings so a refined `web_fetch` for the same URL does not re-download or re-embed the page.
+  4. **Native Reddit JSON & anti-bot handling (`v0.3.6`):** a Reddit HTML `403` or CAPTCHA/WAF stub (`Just a moment...`, `Checking your browser`, `Prove your humanity`, `Enable JavaScript and cookies to continue`, `Attention Required! | Cloudflare`, `Verify you are human`, low prose) triggers a lightweight `.json` request (`limit=25` listings / `limit=50` comment threads, `User-Agent: ztmcp-reader/0.3.6`, same `SafeDnsResolver`/anti-SSRF checks) before any optional renderer. JSON `Listing` children are converted to sanitized `Heading`/`Paragraph`/`Quote` blocks and go through the standard BM25 + BGE-M3 RRF pipeline and `<untrusted_web_content>` wrapper. If `.json` is also `403`-blocked, ztMCP solves Reddit's lightweight JS proof-of-work challenge (`jsc_token` + doubled hex token), refetches HTML and extracts `<shreddit-post>` cards (`post-title`, `author`, `score`, `comment-count`, `permalink`) as compact listing blocks. If every fallback still yields a challenge stub, `web_fetch` returns `web_fetch: target blocked by anti-bot challenge (CAPTCHA/WAF); use web_search or another source`.
+  5. **In-RAM Page Cache:** An 8-entry LRU (`OnceLock<Mutex<...>>`, TTL 300 s) stores parsed pages and computed chunk embeddings so a refined `web_fetch` for the same URL does not re-download or re-embed the page.
 
 ---
 
 ## 4. Target Repository & Release Roadmap
 
-- **v0.1.0 (Current Milestone — Tier 1 MVP):** Single-binary Rust daemon (`tmcp`) supporting autonomous CLI mode, `--mcp-server` stdio bridge, `LoopGuard`, `>3.6KB` spill-to-disk protection, and async task queue.
+- **v0.1.0 (Current Milestone — Tier 1 MVP):** Single-binary Rust daemon (`tmcp`) supporting autonomous CLI mode, `--mcp-server` stdio bridge, `LoopGuard`, `>4.2KB` spill-to-disk protection, and async task queue.
 - **v0.2.0 (Obscura Embedded):** Direct Rust crate integration for Zero-Copy web extraction and local SIMD/BM25 filtering.
 - **v0.3.0 (Tier 2 Native Bridge):** Shared-memory `u32` token ring-buffer and C++ FFI hooks for Basalt / Strata with KV-cache & DeltaNet state rollback.
+
+---
+
+## 5. Defensive Disclosure: Zero-Text Execution & Inference State Rollback Variants
+
+This section is a defensive publication of the architecture and its implementation variants. It is intended to establish prior art and to cover equivalent implementations across inference engines, accelerators, memory tiers, and numeric formats.
+
+### 5.1. Control-Token Interception Before Text Serialization
+Control tokens are intercepted as raw token IDs (`u16`, `u32`, or `u64`) directly at the output of the sampler/decoder, **before** detokenization into UTF-8 text, JSON, or any other serialized format. The intercepted IDs are transported to an external tool runtime through one or more of the following mechanisms:
+
+- lock-free shared memory (`mmap`, POSIX `shm_open`, or equivalent shared ring buffers);
+- PCIe, NVLink, or CXL DMA ring buffers between accelerator and host;
+- a stable C ABI such as `libztmcp.so` (including FFI callbacks invoked from the inference loop).
+
+The same interception point applies after speculative decoding verification commits valid tokens and before any detokenizer, HTTP server, or JSON layer observes the token stream.
+
+### 5.2. Rollback to `pos_start` and Result-Only Prefill
+When a control token requests a tool call, the engine records the pre-tool position `pos_start` and preserves the corresponding inference state. After the tool result is prepared and filtered, the engine:
+
+1. rolls the inference state back to `pos_start`;
+2. optionally discards intermediate tool-call tokens and rejected noise from the active context;
+3. prefills only the tokenized tool-result payload, without recomputing the preceding context.
+
+Variants include restoring a snapshot taken at `pos_start`, truncating a KV cache by sequence position, restoring recurrent/convolutional state snapshots, or combining these methods before a single prefill pass.
+
+### 5.3. Applicability to Architectures, Quantization Formats, and Decoding Schemes
+The disclosure applies to all model architectures and numeric formats, including:
+
+- Transformer KV caches in FP32, FP16, BF16, FP8, INT8, Q8_0, Q4_0, and other quantized or block-scaled formats;
+- recurrent and hybrid architectures, including SSM, Mamba, RWKV, Linear Attention, and Gated DeltaNet, with snapshot and restoration of `recurrent_state` and/or `conv_state` at `pos_start`;
+- speculative decoding and multi-token prediction schemes, including MTP and draft-tree rollback, where unaccepted branches are discarded before state restoration.
+
+### 5.4. Memory Placement and Checkpoint Paging
+Checkpoints and state snapshots may reside at any memory or compute tier, and may be copied, paged, or offloaded between tiers:
+
+- accelerator memory such as GPU VRAM/HBM (CUDA, ROCm, Vulkan, Metal);
+- CPU RAM or pinned host memory (AVX2, AVX-512, NEON, AMX);
+- NPU/TPU memory and other dedicated accelerators;
+- hybrid offload or paging between CPU, GPU, and other memory tiers, including partial or compressed snapshots.
+
+Any implementation that intercepts control tokens before text serialization, performs state rollback to a pre-tool checkpoint with result-only prefill, and/or snapshots recurrent or KV state across these architecture, quantization, decoding, and memory-placement variants is covered by this disclosure.
 

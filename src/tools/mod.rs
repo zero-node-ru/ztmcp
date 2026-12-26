@@ -1,6 +1,7 @@
 use crate::guard::guard_output;
 use crate::worker::TaskManager;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 fn read_only_enabled() -> bool {
@@ -33,10 +34,35 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
     let output = match name {
         "read_file" => {
             let path = extract_field(args_str, "path").ok_or("Missing field: path")?;
-            let start = extract_usize(args_str, "start_line").unwrap_or(1).max(1);
-            let end = extract_usize(args_str, "end_line").unwrap_or(start + 120);
             let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            read_file_window(&content, start, end)
+            let slice = if let Some(symbol) = extract_field(args_str, "symbol")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+            {
+                let (start, end) = match crate::fs_rag::find_symbol_range(&path, &content, &symbol)
+                {
+                    Ok(range) => range,
+                    Err(err) => {
+                        let suggestions =
+                            crate::fs_rag::suggest_symbols(&path, &content, &symbol);
+                        if suggestions.is_empty() {
+                            return Err(err);
+                        }
+                        let list = suggestions
+                            .iter()
+                            .map(|(name, line)| format!("{} (L{})", name, line))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(format!("{}. Did you mean: {}?", err, list));
+                    }
+                };
+                read_file_window_with_limit(&content, start, end, READ_FILE_SYMBOL_MAX_BYTES)
+            } else {
+                let start = extract_usize(args_str, "start_line").unwrap_or(1).max(1);
+                let end = extract_usize(args_str, "end_line").unwrap_or(start + 120);
+                read_file_window(&content, start, end)
+            };
+            wrap_cached_web_slice(&path, slice)
         }
         "edit_file" => {
             let path = extract_field(args_str, "path").ok_or("Missing field: path")?;
@@ -65,11 +91,11 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         }
         "load_cat" => match extract_field(args_str, "cat").unwrap_or_default().as_str() {
             "db" => "DB: pg_dump { url: String, out_file: String }".to_string(),
-            "web" => "Web: web_fetch { url: String, query: String }; web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>".to_string(),
+            "web" => "Web: web_fetch { url: String, query: String, full?: Bool } -> ranked facts, or with full: true saves the full clean page to an untrusted ztmcp_web_*.md file and returns its absolute path + heading TOC; web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>".to_string(),
             "git" => "Git: run_cmd { cmd: \"git status -s\" }".to_string(),
             "sys" => "SYS: run_cmd { cmd: String }, spawn_task { cmd: String }, task_status { id: String }".to_string(),
-            "net" => "NET: web_fetch { url: String, query: String }".to_string(),
-            "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }, read_file { path: String, start_line: Int, end_line: Int }".to_string(),
+            "net" => "NET: web_fetch { url: String, query: String, full?: Bool } (optional ZTMCP_FETCH_PROXY_URL sidecar)".to_string(),
+            "fs" => "FS: code_outline { path: String, depth: Int }, code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }, read_file { path: String, start_line?: Int, end_line?: Int, symbol?: String }".to_string(),
             "mcp" => {
                 let list = crate::mcp_mux::list_mcp_servers()?;
                 format!(
@@ -121,12 +147,20 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         #[cfg(feature = "web-rag")]
         "web_fetch" => {
             let url = extract_field(args_str, "url").ok_or("Missing field: url")?;
-            let query = extract_field(args_str, "query").unwrap_or_default();
-            #[cfg(all(feature = "web-rag", feature = "zero-text"))]
-            let output = crate::zero_text::harness::run_live_web_fetch_zero_text(&url, &query)?;
-            #[cfg(all(feature = "web-rag", not(feature = "zero-text")))]
-            let output = crate::obscura::fetch_and_filter_blocking(&url, &query)?;
-            output
+            let full = extract_bool_field(args_str, "full");
+            if full {
+                crate::obscura::browser::fetch_full_document_blocking(&url)?
+            } else {
+                let query = extract_field(args_str, "query").unwrap_or_default();
+                #[cfg(all(feature = "web-rag", feature = "zero-text"))]
+                {
+                    crate::zero_text::harness::run_live_web_fetch_zero_text(&url, &query)?
+                }
+                #[cfg(all(feature = "web-rag", not(feature = "zero-text")))]
+                {
+                    crate::obscura::fetch_and_filter_blocking(&url, &query)?
+                }
+            }
         }
         #[cfg(feature = "web-rag")]
         "web_search" => {
@@ -140,8 +174,20 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
 }
 
 const READ_FILE_MAX_BYTES: usize = 3000;
+const READ_FILE_SYMBOL_MAX_BYTES: usize = 3500;
 
 fn read_file_window(content: &str, start: usize, end: usize) -> String {
+    read_file_window_with_limit(content, start, end, READ_FILE_MAX_BYTES)
+}
+
+fn read_file_window_with_limit(
+    content: &str,
+    start: usize,
+    end: usize,
+    max_bytes: usize,
+) -> String {
+    let start = start.max(1);
+    let end = end.max(start);
     let mut out = String::new();
     let mut last_line = start.saturating_sub(1);
     let mut truncated = false;
@@ -153,9 +199,9 @@ fn read_file_window(content: &str, start: usize, end: usize) -> String {
     {
         let lineno = idx + 1;
         let mut rendered = format!("{}: {}", lineno, line);
-        if out.len() + rendered.len() + 1 > READ_FILE_MAX_BYTES {
+        if out.len() + rendered.len() + 1 > max_bytes {
             if out.is_empty() {
-                let mut cut = READ_FILE_MAX_BYTES.min(rendered.len());
+                let mut cut = max_bytes.min(rendered.len());
                 while cut > 0 && !rendered.is_char_boundary(cut) {
                     cut -= 1;
                 }
@@ -183,6 +229,25 @@ fn read_file_window(content: &str, start: usize, end: usize) -> String {
     out
 }
 
+fn is_cached_web_doc_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.starts_with("ztmcp_web_") && name.ends_with(".md"))
+        .unwrap_or(false)
+}
+
+fn wrap_cached_web_slice(path: &str, slice: String) -> String {
+    if is_cached_web_doc_path(path) {
+        format!(
+            "<untrusted_web_content source=\"cached-web-page\">\n{}\n</untrusted_web_content>",
+            slice
+        )
+    } else {
+        slice
+    }
+}
+
 fn extract_field(args: &str, key: &str) -> Option<String> {
     let raw = extract_raw_field(args, key)?;
     let raw = raw.trim();
@@ -190,17 +255,25 @@ fn extract_field(args: &str, key: &str) -> Option<String> {
         return None;
     }
     if raw.starts_with('"') {
-        if let Ok(parsed) = serde_json::from_str::<String>(raw) {
-            return Some(parsed);
+        if let Some(decoded) = decode_quoted(raw) {
+            return Some(decoded);
         }
-        return Some(raw.trim_matches('"').to_string());
+        if raw.len() >= 2 {
+            return Some(raw[1..raw.len() - 1].to_string());
+        }
+        return None;
     }
     Some(raw.to_string())
 }
 
 fn extract_usize(args: &str, key: &str) -> Option<usize> {
-    let rest = args[args.find(&format!("{}:", key))? + key.len() + 1..].trim_start();
-    rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+    let value = extract_field(args, key)?;
+    let digits: String = value
+        .trim()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 fn extract_bool_field(args: &str, key: &str) -> bool {
@@ -215,15 +288,7 @@ fn extract_bool_field(args: &str, key: &str) -> bool {
 }
 
 fn extract_string_field(args: &str, key: &str) -> Option<String> {
-    let raw = extract_raw_field(args, key)?;
-    let raw = raw.trim();
-    if raw.starts_with('"') {
-        if let Ok(parsed) = serde_json::from_str::<String>(raw) {
-            return Some(parsed);
-        }
-        return Some(raw.trim_matches('"').to_string());
-    }
-    Some(raw.to_string())
+    extract_field(args, key)
 }
 
 fn extract_mcp_args(args: &str) -> Result<String, String> {
@@ -235,13 +300,128 @@ fn extract_mcp_args(args: &str) -> Result<String, String> {
                 return Ok("{}".to_string());
             }
             if trimmed.starts_with('"') {
-                serde_json::from_str::<String>(trimmed)
-                    .map_err(|e| format!("Invalid MCP args string: {}", e))
+                decode_quoted(trimmed)
+                    .ok_or_else(|| "Invalid MCP args string".to_string())
             } else {
                 Ok(normalize_compact_json(trimmed))
             }
         }
     }
+}
+
+fn scan_quoted_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_quoted(raw: &str) -> Option<String> {
+    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<String>(raw) {
+        return Some(parsed);
+    }
+    // Tolerate literal newlines/control characters inside tool-call strings:
+    // decode common escapes manually instead of rejecting the whole command.
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let mut code = 0u32;
+                let mut ok = true;
+                for _ in 0..4 {
+                    match chars.next().and_then(|c| c.to_digit(16)) {
+                        Some(digit) => code = code * 16 + digit,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                } else {
+                    out.push_str("\\u");
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    Some(out)
+}
+
+fn scan_value_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b'}' | b']' => {
+                if stack.last() == Some(&b) {
+                    stack.pop();
+                    i += 1;
+                    continue;
+                }
+                if stack.is_empty() {
+                    break;
+                }
+                break;
+            }
+            b',' if stack.is_empty() => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
 }
 
 fn extract_raw_field(args: &str, key: &str) -> Option<String> {
@@ -261,23 +441,9 @@ fn extract_raw_field(args: &str, key: &str) -> Option<String> {
         let key_name: String;
         if bytes[i] == b'"' {
             let start = i;
-            i += 1;
-            let mut escaped = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let unescaped = serde_json::from_str::<String>(&args[start..i])
-                .unwrap_or_else(|_| args[start + 1..i.saturating_sub(1)].to_string());
-            key_name = unescaped;
+            let end = scan_quoted_end(bytes, start)?;
+            key_name = decode_quoted(&args[start..end])?;
+            i = end;
         } else {
             let start = i;
             while i < bytes.len()
@@ -297,7 +463,7 @@ fn extract_raw_field(args: &str, key: &str) -> Option<String> {
             while i < bytes.len() && bytes[i] != b',' && bytes[i] != b'}' {
                 i += 1;
             }
-            if i < bytes.len() && bytes[i] == b',' {
+            if bytes.get(i) == Some(&b',') {
                 i += 1;
                 continue;
             }
@@ -307,41 +473,32 @@ fn extract_raw_field(args: &str, key: &str) -> Option<String> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let val_start = i;
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' if depth > 0 => depth -= 1,
-                b']' if depth > 0 => depth -= 1,
-                b',' if depth == 0 => break,
-                b'}' if depth == 0 => break,
-                _ => {}
-            }
-            i += 1;
+        if i >= bytes.len() {
+            return None;
         }
-        let raw = args[val_start..i].trim().to_string();
+        let val_start = i;
+        let val_end = if bytes[i] == b'"' {
+            scan_quoted_end(bytes, i)?
+        } else {
+            scan_value_end(bytes, i)
+        };
+        if val_end <= val_start {
+            return None;
+        }
+        let raw = args[val_start..val_end].trim().to_string();
         if key_name == key {
             return Some(raw);
         }
-        if i < bytes.len() && bytes[i] == b',' {
+        i = val_end;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b',') {
             i += 1;
             continue;
+        }
+        if bytes.get(i) == Some(&b'}') {
+            return None;
         }
         return None;
     }
@@ -440,6 +597,162 @@ mod tests {
         );
         assert_eq!(extract_field("{depth: 2}", "depth").as_deref(), Some("2"));
     }
+    #[test]
+    fn extract_field_handles_multiline_quotes_braces_and_semicolons() {
+        let escaped = r#"{ cmd: "python3 -c \"data = {'a': 1}; print(data['a'])\"" }"#;
+        assert_eq!(
+            extract_field(escaped, "cmd").as_deref(),
+            Some("python3 -c \"data = {'a': 1}; print(data['a'])\"")
+        );
+        let escaped_newlines =
+            r#"{ cmd: "printf '%s\n' \"{a;b}\"; printf '%s\n' 'done'" }"#;
+        assert_eq!(
+            extract_field(escaped_newlines, "cmd").as_deref(),
+            Some("printf '%s\n' \"{a;b}\"; printf '%s\n' 'done'")
+        );
+        let literal_newline = "{\n  cmd: \"printf 'line1\\n'\n; printf 'line2\\n'\"\n}";
+        assert_eq!(
+            extract_field(literal_newline, "cmd").as_deref(),
+            Some("printf 'line1\n'\n; printf 'line2\n'")
+        );
+    }
+
+    #[test]
+    fn run_cmd_executes_multiline_composite_commands() {
+        let workers = TaskManager::default();
+        let quoted = r#"run_cmd { cmd: "printf '%s\n' \"{quoted}\"; printf '%s\n' 'semi;ok'" }"#;
+        let out = execute_command(quoted, &workers).expect("quoted composite run_cmd");
+        assert!(out.contains("{quoted}"), "{out}");
+        assert!(out.contains("semi;ok"), "{out}");
+
+        let literal = "run_cmd {\n  cmd: \"printf 'first;part\\n'; \nprintf '%s\\n' '{nested}'\"\n}";
+        let out = execute_command(literal, &workers).expect("multiline run_cmd");
+        assert!(out.contains("first;part"), "{out}");
+        assert!(out.contains("{nested}"), "{out}");
+        assert!(!out.contains("Unknown command"), "{out}");
+    }
+
+    #[test]
+    fn read_file_symbol_returns_body_with_line_numbers_and_budget() {
+        let path = std::env::temp_dir().join(format!(
+            "ztmcp_symbol_lookup_{}.rs",
+            uuid::Uuid::new_v4()
+        ));
+        let mut body = String::from(
+            "pub fn demo_symbol(input: usize) -> usize {\n    let mut total = input;\n    if total > 2 {\n        total += 1;\n    }\n    total\n}\n\npub const LIMIT_BYTES: usize = 3500;\npub static ENABLED: bool = true;\npub type Number = usize;\n",
+        );
+        body.push_str("impl DemoOnly {\n    pub fn value(&self) -> usize {\n        7\n    }\n}\n");
+        body.push_str("pub fn huge_symbol() -> usize {\n");
+        for i in 0..220 {
+            body.push_str(&format!("    let value_{} = {};\n", i, i));
+        }
+        body.push_str("    0\n}\n");
+        std::fs::write(&path, body).unwrap();
+        let workers = TaskManager::default();
+        let p = path.to_string_lossy();
+
+        let out = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"demo_symbol\" }}", p),
+            &workers,
+        )
+        .unwrap();
+        assert!(out.contains("1: pub fn demo_symbol"), "{out}");
+        assert!(out.contains("6:     total"), "{out}");
+        assert!(!out.contains("LIMIT_BYTES"), "{out}");
+
+        let out = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"LIMIT_BYTES\" }}", p),
+            &workers,
+        )
+        .unwrap();
+        assert!(out.contains("9: pub const LIMIT_BYTES"), "{out}");
+
+        let out = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"ENABLED\" }}", p),
+            &workers,
+        )
+        .unwrap();
+        assert!(out.contains("10: pub static ENABLED"), "{out}");
+
+        let out = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"Number\" }}", p),
+            &workers,
+        )
+        .unwrap();
+        assert!(out.contains("11: pub type Number"), "{out}");
+
+        let out = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"DemoOnly\" }}", p),
+            &workers,
+        )
+        .unwrap();
+        assert!(out.contains("12: impl DemoOnly"), "{out}");
+        assert!(out.contains("16: }"), "{out}");
+
+        let out = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"value\" }}", p),
+            &workers,
+        )
+        .unwrap();
+        assert!(out.contains("13:     pub fn value"), "{out}");
+
+        let out = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"huge_symbol\" }}", p),
+            &workers,
+        )
+        .unwrap();
+        assert!(out.contains("17: pub fn huge_symbol"), "{out}");
+        assert!(out.contains("continue with start_line:"), "{out}");
+        let before_hint = out.split("[read_file truncated").next().unwrap();
+        assert!(before_hint.len() <= 3500, "symbol body exceeded 3500B: {}", before_hint.len());
+
+        let err = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"missing_symbol\" }}", p),
+            &workers,
+        )
+        .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_file_symbol_fuzzy_misspelling_suggests_candidates() {
+        let path = std::env::temp_dir().join(format!(
+            "ztmcp_symbol_fuzzy_{}.rs",
+            uuid::Uuid::new_v4()
+        ));
+        let body = "pub fn checkpoint_rollback() {}\npub fn checkpoint_restore() {}\npub fn restore_kv_cache() {}\n";
+        std::fs::write(&path, body).unwrap();
+        let workers = TaskManager::default();
+        let p = path.to_string_lossy();
+
+        let err = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"checkpoint_rolback\" }}", p),
+            &workers,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Did you mean:"),
+            "fuzzy lookup must list suggestions: {err}"
+        );
+        assert!(
+            err.contains("checkpoint_rollback (L1)"),
+            "closest substring candidate must lead the list: {err}"
+        );
+        let list = err.split("Did you mean: ").nth(1).unwrap_or("");
+        assert!(list.split(", ").count() <= 5, "too many suggestions: {err}");
+        assert!(list.matches(" (L").count() >= 2, "expected ranked candidates: {err}");
+
+        let err = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"Roleback\" }}", p),
+            &workers,
+        )
+        .unwrap_err();
+        assert!(err.contains("Did you mean:"), "{err}");
+        assert!(err.contains("checkpoint_rollback (L1)"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn read_only_blocks_mutating_commands() {
         if std::env::var("ZTMCP_RO_CHILD").ok().as_deref() == Some("1") {

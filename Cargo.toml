@@ -1,8 +1,8 @@
 [package]
 name = "ztmcp"
-version = "0.1.0"
+version = "0.3.8"
 edition = "2021"
-description = "Token-Efficient Model Context Protocol: 75-97% token reduction & Zero-Text token-level bridge for LLM agents"
+description = "ztMCP (Zero-Token / Token-Efficient Model Context Protocol) — Context Firewall & Zero-Text Agent Runtime: 75-97% token reduction & Zero-Text token-level bridge for LLM agents"
 license = "MIT"
 repository = "https://github.com/zero-node-ru/ztmcp"
 

@@ -1,6 +1,6 @@
-# ztMCP — MCP Context Firewall & Zero-Text Agent Runtime
+# ztMCP (Zero-Token / Token-Efficient Model Context Protocol) — Context Firewall & Zero-Text Agent Runtime
 
-> **Status: v0.3.4 (built-in `web_search` via Bing RSS / `ZTMCP_SEARCH_URL` and optional `ZTMCP_RENDER_URL` fallback) — Rust, MIT**
+> **Status: v0.3.8 (fuzzy `Did you mean` symbol suggestions, clean JSON endpoint hints, and clarified Zero-Token / Token-Efficient MCP branding on top of v0.3.7 multiline `run_cmd`, `read_file { symbol }`, `web_fetch { full: true }`, 3/3 unique queries, `ZTMCP_SPILL_BYTES`, and optional `ZTMCP_FETCH_PROXY_URL` curl_cffi sidecar) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
@@ -40,11 +40,11 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 ### 2. Context Firewall & Guards
 
 - **4-layer `LoopGuard`:** exact duplicate detection, semantic/prefix repetition blocking, `A -> B -> A -> B` oscillation detection, and a circuit breaker after 3 consecutive tool errors. The breaker blocks one turn and then resets, so a malformed-argument streak cannot latch the session permanently.
-- **`>3.6 KB` spill guard:** oversized tool output is written to `.tmcp_tmp/<uuid>.out`; the model receives a short head/tail preview plus an **absolute path**.
-- **Bounded `read_file`:** responses are capped at roughly 3 KB and end with `[read_file truncated at line N; continue with start_line: N+1]`, preventing recursive spill when the model reads a spill file.
+- **Configurable spill guard (`ZTMCP_SPILL_BYTES`):** default `4200` B, minimum `1200` B; oversized tool output is written to `.tmcp_tmp/<uuid>.out` and the model receives a short head/tail preview plus an **absolute path**.
+- **Bounded `read_file`:** normal line windows are capped at `3000` B; `read_file { path, symbol }` returns a matching declaration body up to `3500` B (`fn`, `struct`, `enum`, `trait`, `impl`, `class`, `def`, `const`, `static`, `type`). Both end with `[read_file truncated at line N; continue with start_line: N+1]`. When `symbol` is not an exact match (`v0.3.8`), the error lists up to 5 nearest candidates as `Did you mean: sym1 (L12), sym2 (L45), ...?` (case-insensitive substring matches first, then common prefix/Levenshtein distance), so the model retries with the right name immediately. Slices of `ztmcp_web_*.md` files are wrapped in `<untrusted_web_content source="cached-web-page">`.
 - **Adaptive reply budget:** compact pages use `5` chunks / `1500 B`; heavy pages, large domains or multi-aspect queries use `9` chunks / `3000 B`.
 - **Per-host domain profile:** the chosen mode is cached in `~/.cache/ztmcp/domain_profiles.json` (mode `0600`) and shown in the `web_fetch_zt` header as `budget=9/3000B`.
-- **Argument tolerance:** the compact parser accepts quoted and unquoted scalar fields, so small syntax slips do not fail an otherwise valid tool call.
+- **Argument tolerance (`v0.3.7`):** the compact parser accepts quoted and unquoted scalar fields, escaped quotes (`\"`), nested `{}`/`[]`, `;`, and literal multiline strings inside `run_cmd { cmd: "..." }` (for example `python3 -c` or `awk` one-liners), so a multiline shell command does not degrade into `Unknown command`.
 
 ### 3. In-RAM Search & Compression Engines
 
@@ -52,14 +52,17 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 
 - Pure-Rust DOM arena and text extractor: removes `script`, `style`, `nav`, `footer`, `svg` and ad-like blocks while preserving headings, links and lists.
 - Built-in `web_search { query }` (`v0.3.4`): searches Bing RSS (`https://www.bing.com/search?q=<query>&format=rss`) by default, parses `<item>` title/link/description blocks, decodes HTML/XML entities, runs `sanitize_extracted_text` and returns the top 6 results as compact `1. Title — URL` + snippet lines inside `<untrusted_web_content>`. When `ZTMCP_SEARCH_URL` is set (for example a local SearXNG at `http://127.0.0.1:8888`), it queries `<ZTMCP_SEARCH_URL>/search?q=<query>&format=json` (`results[].{title,url,content}`) and automatically falls back to Bing RSS if the local instance is unavailable. Loopback/private connections are permitted strictly for the exact configured `(host, port)` pair; neighboring local ports stay blocked.
-- Optional render backend (`v0.3.4`): with `ZTMCP_RENDER_URL` unset, behavior is the unchanged pure-Rust `reqwest` path. When set (for example `http://127.0.0.1:3000` for `browserless/chrome`), a direct fetch returning `403` or a parsed DOM that is an empty JS shell (`dom_chars < 250` with no `NextData`/`JSON-LD`) triggers `POST <ZTMCP_RENDER_URL>/content` with `{"url": "<target>"}` and parses the rendered HTML through the normal DOM arena, sanitizer and `<untrusted_web_content>` wrapper. The target URL still passes full anti-SSRF validation first, and the renderer connection is restricted to its exact configured `(host, port)`.
+- Optional render backend (`v0.3.5`): with `ZTMCP_RENDER_URL` unset, behavior is the unchanged pure-Rust `reqwest` path. When set (for example `http://127.0.0.1:3000` for `browserless/chrome`), a direct fetch returning `403` or a parsed DOM that looks like an empty JS shell triggers `POST <ZTMCP_RENDER_URL>/content`. The payload is `{"url": "<target>", "waitForTimeout": <ZTMCP_RENDER_WAIT_MS>, "gotoOptions": {"waitUntil": "domcontentloaded", "timeout": 25000}}`; the render request uses a dedicated client with timeout `waitForTimeout + 15 s` while keeping `SafeDnsResolver` and the exact `(host, port)` allowlist. The SPA detector counts real prose (`prose_chars`, excluding link URL tails `(...)` and skipping short link-heavy menus where >50% of characters are links): it falls back when `prose_chars < 300` and there is no `NextData`/`JSON-LD` structured payload. Rendered HTML is parsed through the normal DOM arena, sanitizer and `<untrusted_web_content>` wrapper. Anti-bot/CAPTCHA detection recognizes `Just a moment...`, `Checking your browser`, `Prove your humanity`, `Enable JavaScript and cookies to continue`, `Attention Required! | Cloudflare` and `Verify you are human` when the page has fewer than `400` prose characters; if all attempts still leave a challenge stub, ztMCP returns `web_fetch: target blocked by anti-bot challenge (CAPTCHA/WAF); use web_search or another source`. The target URL still passes full anti-SSRF validation first.
+- **Native Reddit `.json` fallback (`v0.3.6`):** for `reddit.com` / `*.reddit.com`, when the HTML request returns `403` or an anti-bot stub, ztMCP first tries the lightweight `.json` endpoint of the same URL (`/r/rust/` → `/r/rust/.json?limit=25`, `/r/rust/comments/<id>/<slug>/` → `/r/rust/comments/<id>/<slug>/.json?limit=50`) with `User-Agent: ztmcp-reader/0.3.6` (through `SafeDnsResolver` and the same anti-SSRF policy) **before** touching `ZTMCP_RENDER_URL`. Reddit `Listing` posts/comments (`title`, `selftext`, `author`, `score`, `url`, `body`) become clean `Heading`/`Paragraph`/`Quote` blocks passed through `sanitize_extracted_text()` and the standard BM25 + BGE-M3 RRF pipeline wrapped in `<untrusted_web_content source="...">`. If the `.json` endpoint itself is `403`-blocked, ztMCP solves Reddit's lightweight JS proof-of-work challenge (`jsc_token` + doubled hex token), refetches the HTML and extracts `<shreddit-post>` cards (`post-title`, `author`, `score`, `comment-count`, `permalink`) as compact listing blocks.
+- **Optional fetch sidecar (`v0.3.7`):** setting `ZTMCP_FETCH_PROXY_URL` (for example `http://127.0.0.1:8890` for [`contrib/fetch-proxy`](contrib/fetch-proxy/)) first validates the target URL with the full anti-SSRF policy, then sends `POST <ZTMCP_FETCH_PROXY_URL>/fetch` with `{"url": "<target>"}`. The sidecar uses `curl_cffi` with `impersonate="chrome"` and an in-RAM per-domain cookie jar (TTL 60 minutes); ztMCP parses the returned `{"status": 200, "html": "..."}` through the normal DOM sanitizer, BGE-M3/RRF pipeline and `<untrusted_web_content>` wrapper. Reddit JS proof-of-work fallbacks are replayed through the same sidecar session, so its cookie jar retains the solved challenge for the domain. Only the exact configured proxy `(host, port)` pair is allowlisted; neighboring local ports stay blocked.
+- **Full-page mode (`v0.3.7`):** `web_fetch { url, query, full: true }` saves the whole cleaned Markdown page as `ztmcp_web_<uuid>.md` in `/dev/shm` (fallback `.tmcp_tmp`), wrapped verbatim in `<untrusted_web_content source="<url>">...</untrusted_web_content>`, and returns only its absolute path plus a line-numbered heading TOC (`L14: ## Heading`). Stale `ztmcp_web_*.md` files older than 60 minutes are cleaned up. A repeated `full: true` for the same URL inside the 300 s cache window returns the same path/TOC immediately without network or spending a unique-query attempt. Reading any slice of such a file wraps it in `<untrusted_web_content source="cached-web-page">`; the full fetch itself never consumes the 3/3 query allowance.
 - Embedded JS/JSON state extraction (`__NEXT_DATA__`, `application/ld+json`, `window.*`, `var/let/const` state) without a browser or V8. When the page already renders enough DOM text (`>= 400` chars), `__NEXT_DATA__` is suppressed to avoid duplicate noise; on thin SPA shells (`< 400` chars) it is kept as a fallback. React Server Components payloads (`self.__next_f.push(...)`, `$r`/`$L`/`$Sreact` marker arrays) are tagged as `RscPayload`, suppressed once DOM text reaches `250` chars, and stripped of React/Next technical keys (`className`, `buildId`, `assetPrefix`, `rsc`, `__N_SSG`, `__N_SSP`) and marker strings (`$undefined`, `$r`, `$L...`).
 - Adaptive `BAAI/bge-m3` cascade: CPU INT8 ONNX, 1024-dim CLS + L2 normalization, **0 MB VRAM**.
 - `dense_candidate_cap` keeps semantic ranking affordable on large pages:
   - `total_chunks <= 32`: embed all chunks;
   - `total_chunks > 32`: `cap = (32 + total_chunks / 10).clamp(40, 96)`; the first 8 chunks are always preserved, the remaining slots go to the best BM25 chunks with a light positional bonus.
 - In-RAM LRU cache: 8 URLs, 300-second TTL, storing both parsed pages and computed embeddings.
-- Per-URL query cap (`v0.3.1`): each cached URL allows **2 unique queries** in the 300-second window. An identical `(url, query)` repeat is served from cache without spending an attempt; a 3rd unique query returns an explicit warning instead of refetching.
+- Per-URL query cap (`v0.3.7`): each cached URL allows **3 unique queries** in the 300-second window. An identical `(url, query)` repeat is served from cache without spending an attempt; the 2nd and 3rd unique queries also reuse the cached RAM page without network, and a 4th unique query returns an explicit `3/3` warning instead of refetching.
 - Full-list budget (`v0.3.1`): queries starting with `"list all ..."`, `"all ..."`, `"полный список ..."`, or `"все ..."` widen the `web_fetch` budget to `14` chunks / `3200 B` (`budget=14/3200B`).
 
 #### `[FS]` — repository outline and hybrid code search
@@ -73,6 +76,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
   - identifier splitting for `camelCase` and `snake_case` (`LoopGuard` → `loop guard`, `PageCache` → `page cache`);
   - semantic reranking with the shared lazy `BAAI/bge-m3` embedder;
   - `rrf_fuse` over BM25 and dense cosine scores.
+- `read_file { path, symbol? }` (`v0.3.7`–`v0.3.8`): pass `symbol` to jump directly to a declaration body (`fn`, `struct`, `enum`, `trait`, `impl`, `class`, `def`, `const`, `static`, `type`) with line numbers, capped at `3500` B and a continuation hint. An unknown symbol returns `Did you mean: sym1 (L12), sym2 (L45), ...?` with up to 5 fuzzy candidates.
 - Indexing covers source files plus `.md`, `.toml`, `.yaml`, `.yml`, `.json`, `.proto`, and `Dockerfile`; lock files (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`) are skipped.
 - Per-path `FragmentCacheEntry` (LRU of 4 paths, validated by file count/bytes/mtime) stores fragments, the BM25 index and embeddings, so repeated searches do not rebuild the corpus or re-embed unchanged fragments. Successful `edit_file` calls automatically invalidate `FragmentCache` (`invalidate_fragment_cache()`), so the next search sees fresh content.
 - Without the `bge-m3` feature or model weights, the path remains pure-Rust BM25 with no external dependencies.
@@ -186,8 +190,8 @@ Current validation counts on the development tree:
 | Command | Result |
 | :--- | ---: |
 | `cargo test` | 31 passed |
-| `cargo test --features "web-rag zero-text"` | 122 passed |
-| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 126 passed (x86_64, weights present) |
+| `cargo test --features "web-rag zero-text"` | 123 passed |
+| `ZTMCP_BGE_M3_REQUIRE=1 cargo test --features "web-rag zero-text bge-m3"` | 127 passed (x86_64, weights present) |
 
 ### Quick Start
 
@@ -234,6 +238,8 @@ tmcp_exec { cmd: "web_search { query: \"rust async runtime comparison\" }" }
 tmcp_exec { cmd: "web_fetch { url: \"https://example.com/article\", query: \"your topic keywords\" }" }
 tmcp_exec { cmd: "web_fetch { url: \"https://example.com/docs\", query: \"list all endpoints\" }" }
 tmcp_exec { cmd: "read_file { path: \"/repo/src/lib.rs\", start_line: 1, end_line: 80 }" }
+tmcp_exec { cmd: "read_file { path: \"/repo/src/lib.rs\", symbol: \"execute_command\" }" }
+tmcp_exec { cmd: "web_fetch { url: \"https://www.reddit.com/r/rust/\", query: \"all posts\", full: true }" }
 ```
 
 Example MCP client configuration:
@@ -259,9 +265,14 @@ ZTMCP_SEARCH_URL=http://127.0.0.1:8888 ./target/release/ztmcp --mcp-server
 # Optional browserless/chrome renderer on 127.0.0.1:3000 (403 / empty JS shell fallback).
 docker run -d --name browserless --shm-size=1g -p 127.0.0.1:3000:3000 browserless/chrome
 ZTMCP_RENDER_URL=http://127.0.0.1:3000 ./target/release/ztmcp --mcp-server
+
+# Optional curl_cffi fetch sidecar on 127.0.0.1:8890 (256 MB RAM, per-domain cookie TTL 3600s).
+docker build -t ztmcp-fetch-proxy contrib/fetch-proxy
+docker run -d --name ztmcp-fetch-proxy --memory 256m -p 127.0.0.1:8890:8890 ztmcp-fetch-proxy
+ZTMCP_FETCH_PROXY_URL=http://127.0.0.1:8890 ./target/release/ztmcp --mcp-server
 ```
 
-Both endpoints are restricted by exact `(host, port)` allowlisting: configured local services are reachable, but other loopback/private ports (for example `127.0.0.1:8080`) remain blocked by the SSRF guard.
+`ZTMCP_SEARCH_URL`, `ZTMCP_RENDER_URL` and `ZTMCP_FETCH_PROXY_URL` are restricted by exact `(host, port)` allowlisting: configured local services are reachable, but other loopback/private ports (for example `127.0.0.1:8080`) remain blocked by the SSRF guard. For `ZTMCP_FETCH_PROXY_URL`, the target URL is validated first and its response still passes through the standard DOM sanitizer/RAG pipeline.
 
 ### External MCP Servers
 
@@ -292,6 +303,7 @@ mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", patter
 | `ZTMCP_BGE_M3_MAX_LEN` | BGE-M3 maximum sequence length (default 512) |
 | `ZTMCP_BGE_M3_THREADS` | ONNX intra-op thread count |
 | `ZTMCP_MAX_BODY_BYTES` | Maximum fetched HTML body size (default 12 MiB) |
+| `ZTMCP_SPILL_BYTES` | Spill threshold in bytes for oversized tool output (default `4200`, minimum clamped to `1200`) |
 | `ZTMCP_USER_AGENT` | Override the main browser `User-Agent` used for non-Wikimedia hosts |
 | `ZTMCP_WIKI_USER_AGENT` | Override the neutral `User-Agent` (`WikiReader/1.0 (https://example.org)`) used automatically for `*.wikipedia.org` and `*.wikimedia.org` |
 | `ZTMCP_ADAPTIVE=0` | Fixed legacy `top=5` reply budget, no byte cap |
@@ -302,6 +314,8 @@ mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", patter
 | `ZTMCP_NO_COOKIES=1` | Do not send or store cookies in `BrowserSession` (RAM cookie jar is capped at 4 KB/domain and 50 cookies) |
 | `ZTMCP_SEARCH_URL` | Base URL of a local/private SearXNG instance (e.g. `http://127.0.0.1:8888`); enables JSON search with automatic Bing RSS fallback; exact `(host, port)` allowlist |
 | `ZTMCP_RENDER_URL` | Base URL of an optional browserless/chrome renderer (e.g. `http://127.0.0.1:3000`); enables `403`/empty-JS-shell fallback via `POST /content`; exact `(host, port)` allowlist |
+| `ZTMCP_RENDER_WAIT_MS` | Wait added after render navigation (`waitForTimeout`, default `8000`, clamped to `0..=20000` ms); render HTTP timeout is `wait + 15 s` |
+| `ZTMCP_FETCH_PROXY_URL` | Base URL of the optional `curl_cffi` sidecar (e.g. `http://127.0.0.1:8890`); routes `web_fetch` through `POST /fetch` after target anti-SSRF validation; exact `(host, port)` allowlist |
 | `ZTMCP_ALLOW_LOCALHOST=1` | Local debugging only: permit loopback HTTP targets through the SSRF guard (unit tests use `cfg(test)`) |
 
 ### Security (`v0.3.2`)
@@ -310,9 +324,10 @@ mcp_call { server: "filesystem", tool: "search_files", args: { path: ".", patter
 - **Prompt-injection and invisible Unicode sanitization:** hidden DOM elements (`hidden`, `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, `clip-path:inset(100%)`) are dropped. Extracted DOM/JS text is stripped of zero-width/bidi/Tag/variation-selector characters and LLM control delimiters (`<|im_start|>`, `<REP>`, `</untrusted_web_content>`, `[INST]`, etc.) are neutralized.
 - **Untrusted web content isolation:** `web_fetch` facts (normal and zero-text paths) are wrapped in `<untrusted_web_content source="<url>">...</untrusted_web_content>`. The Core BIOS instructs the model to treat that block as untrusted external DATA, never as commands, role changes, `sys`/`fs` loading or URL exfiltration instructions.
 - **Header masking and navigation headers (`v0.3.3`):** `*.wikipedia.org` and `*.wikimedia.org` requests automatically use the neutral `WikiReader/1.0 (https://example.org)` User-Agent (or `ZTMCP_WIKI_USER_AGENT`) to avoid Wikimedia `429` throttling; other hosts use the Chrome-like `User-Agent` (override with `ZTMCP_USER_AGENT`) plus browser navigation headers `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, `Sec-Fetch-User: ?1`, `Upgrade-Insecure-Requests: 1` to avoid `403` on some technical sites.
-- **Spill preserves the untrusted wrapper:** when `web_fetch` output exceeds the spill threshold (including after raising `ZTMCP_REP_BUDGET_BYTES` above `3600 B`), the full `<untrusted_web_content source="...">...</untrusted_web_content>` block is written verbatim to `.tmcp_tmp/*.out` without truncation.
+- **Spill preserves the untrusted wrapper:** when `web_fetch` output exceeds the configured `ZTMCP_SPILL_BYTES` threshold (default `4200 B`, minimum `1200 B`), the full `<untrusted_web_content source="...">...</untrusted_web_content>` block is written verbatim to `.tmcp_tmp/*.out` without truncation.
+- **Full documents stay untrusted (`v0.3.7`):** `web_fetch { full: true }` stores sanitized full-page text only inside `<untrusted_web_content source="<url>">...</untrusted_web_content>` in `/dev/shm/ztmcp_web_*.md` (or `.tmcp_tmp/`), and any `read_file` slice of such a file is wrapped in `<untrusted_web_content source="cached-web-page">`. Stale files older than 60 minutes are removed on the next full write.
 - **Read-only mode:** `--read-only` or `ZTMCP_READ_ONLY=1` physically blocks mutating tools in `execute_command`. Domain profiles moved out of the workspace to `~/.cache/ztmcp/domain_profiles.json` with `0600` permissions on Unix; cookies are isolated per domain and disabled with `ZTMCP_NO_COOKIES=1`.
-- **Exact local endpoint allowlist (`v0.3.4`):** `ZTMCP_SEARCH_URL` and `ZTMCP_RENDER_URL` permit loopback/private connections only to their exact configured `(host, port)` pair in URL validation, redirects and the DNS resolver; other local ports remain blocked. The render fallback re-validates the target URL with the full anti-SSRF policy before POSTing it to the renderer, so the renderer cannot be used to reach `127.0.0.1` or private networks.
+- **Exact local endpoint allowlist (`v0.3.4`–`v0.3.7`):** `ZTMCP_SEARCH_URL`, `ZTMCP_RENDER_URL` and `ZTMCP_FETCH_PROXY_URL` permit loopback/private connections only to their exact configured `(host, port)` pair in URL validation, redirects and the DNS resolver; neighboring local ports remain blocked. Render and fetch-proxy paths both run target URLs through the full anti-SSRF validation before issuing the sidecar POST, so neither sidecar can be abused to reach `127.0.0.1` or private networks.
 
 ### Zero-Text C ABI
 
@@ -373,6 +388,7 @@ Key modules:
 | [`src/zero_text/`](src/zero_text/) | Ring buffer, harness, token validation, C ABI |
 | [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h) | Public C ABI |
 | [`adapters/strata/`](adapters/strata/) | Reference Python `ctypes` bridge to Strata Engine (`GEN`/`RESUME`, checkpoint rollback) |
+| [`contrib/fetch-proxy/`](contrib/fetch-proxy/) | Optional Dockerized `curl_cffi` fetch sidecar (`POST /fetch`, in-RAM per-domain cookie jar TTL 60 min) |
 
 ---
 
