@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+title: "ztMCP: MCP Context Firewall & Zero-Text Agent Runtime"
+authors:
+  - alias: "zero-node-ru"
+repository-code: "https://github.com/zero-node-ru/ztmcp"
+license: "MIT"
+version: "0.3.6"
+date-released: "2026-12-26"
+keywords:
+  - "mcp"
+  - "context-firewall"
+  - "llm-agents"
+  - "token-optimization"
+  - "zero-text"
+  - "kv-cache-rollback"
+  - "gated-deltanet"
+  - "rust"

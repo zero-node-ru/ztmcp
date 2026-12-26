@@ -91,3 +91,44 @@ To prevent intermediate tool schemas, raw search queries, and rejected noise fro
 - **v0.2.0 (Obscura Embedded):** Direct Rust crate integration for Zero-Copy web extraction and local SIMD/BM25 filtering.
 - **v0.3.0 (Tier 2 Native Bridge):** Shared-memory `u32` token ring-buffer and C++ FFI hooks for Basalt / Strata with KV-cache & DeltaNet state rollback.
 
+---
+
+## 5. Defensive Disclosure: Zero-Text Execution & Inference State Rollback Variants
+
+This section is a defensive publication of the architecture and its implementation variants. It is intended to establish prior art and to cover equivalent implementations across inference engines, accelerators, memory tiers, and numeric formats.
+
+### 5.1. Control-Token Interception Before Text Serialization
+Control tokens are intercepted as raw token IDs (`u16`, `u32`, or `u64`) directly at the output of the sampler/decoder, **before** detokenization into UTF-8 text, JSON, or any other serialized format. The intercepted IDs are transported to an external tool runtime through one or more of the following mechanisms:
+
+- lock-free shared memory (`mmap`, POSIX `shm_open`, or equivalent shared ring buffers);
+- PCIe, NVLink, or CXL DMA ring buffers between accelerator and host;
+- a stable C ABI such as `libztmcp.so` (including FFI callbacks invoked from the inference loop).
+
+The same interception point applies after speculative decoding verification commits valid tokens and before any detokenizer, HTTP server, or JSON layer observes the token stream.
+
+### 5.2. Rollback to `pos_start` and Result-Only Prefill
+When a control token requests a tool call, the engine records the pre-tool position `pos_start` and preserves the corresponding inference state. After the tool result is prepared and filtered, the engine:
+
+1. rolls the inference state back to `pos_start`;
+2. optionally discards intermediate tool-call tokens and rejected noise from the active context;
+3. prefills only the tokenized tool-result payload, without recomputing the preceding context.
+
+Variants include restoring a snapshot taken at `pos_start`, truncating a KV cache by sequence position, restoring recurrent/convolutional state snapshots, or combining these methods before a single prefill pass.
+
+### 5.3. Applicability to Architectures, Quantization Formats, and Decoding Schemes
+The disclosure applies to all model architectures and numeric formats, including:
+
+- Transformer KV caches in FP32, FP16, BF16, FP8, INT8, Q8_0, Q4_0, and other quantized or block-scaled formats;
+- recurrent and hybrid architectures, including SSM, Mamba, RWKV, Linear Attention, and Gated DeltaNet, with snapshot and restoration of `recurrent_state` and/or `conv_state` at `pos_start`;
+- speculative decoding and multi-token prediction schemes, including MTP and draft-tree rollback, where unaccepted branches are discarded before state restoration.
+
+### 5.4. Memory Placement and Checkpoint Paging
+Checkpoints and state snapshots may reside at any memory or compute tier, and may be copied, paged, or offloaded between tiers:
+
+- accelerator memory such as GPU VRAM/HBM (CUDA, ROCm, Vulkan, Metal);
+- CPU RAM or pinned host memory (AVX2, AVX-512, NEON, AMX);
+- NPU/TPU memory and other dedicated accelerators;
+- hybrid offload or paging between CPU, GPU, and other memory tiers, including partial or compressed snapshots.
+
+Any implementation that intercepts control tokens before text serialization, performs state rollback to a pre-tool checkpoint with result-only prefill, and/or snapshots recurrent or KV state across these architecture, quantization, decoding, and memory-placement variants is covered by this disclosure.
+
