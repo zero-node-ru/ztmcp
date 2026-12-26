@@ -71,6 +71,7 @@ const ALLOWED_PORTS: &[u16] = &[80, 443, 8080, 8443];
 
 const SEARCH_URL_ENV: &str = "ZTMCP_SEARCH_URL";
 const RENDER_URL_ENV: &str = "ZTMCP_RENDER_URL";
+const FETCH_PROXY_URL_ENV: &str = "ZTMCP_FETCH_PROXY_URL";
 
 /// Exact `(host, port)` pair explicitly configured by the operator through
 /// `ZTMCP_SEARCH_URL` or `ZTMCP_RENDER_URL`.
@@ -116,8 +117,18 @@ pub fn render_endpoint_from_env() -> Option<Endpoint> {
     endpoint_from_env(RENDER_URL_ENV)
 }
 
+pub fn fetch_proxy_endpoint_from_env() -> Option<Endpoint> {
+    endpoint_from_env(FETCH_PROXY_URL_ENV)
+}
+
+pub fn fetch_proxy_base_from_env() -> Option<String> {
+    let raw = env_override(FETCH_PROXY_URL_ENV)?;
+    endpoint_from_base_url(&raw)?;
+    Some(raw.trim_end_matches('/').to_string())
+}
+
 fn configured_endpoints() -> Vec<Endpoint> {
-    [SEARCH_URL_ENV, RENDER_URL_ENV]
+    [SEARCH_URL_ENV, RENDER_URL_ENV, FETCH_PROXY_URL_ENV]
         .iter()
         .filter_map(|name| endpoint_from_env(name))
         .collect()
@@ -710,6 +721,38 @@ mod tests {
         )
         .is_err());
         assert!(endpoint_from_base_url("file:///etc/passwd").is_none());
+    }
+
+    #[test]
+    fn fetch_proxy_endpoint_has_exact_host_port_allowlist() {
+        let proxy = endpoint_from_base_url("http://127.0.0.1:8890/").unwrap();
+        assert_eq!(
+            proxy,
+            Endpoint {
+                host: "127.0.0.1".to_string(),
+                port: 8890
+            }
+        );
+        let endpoints = vec![proxy];
+        assert!(validate_url_with_endpoints(
+            "http://127.0.0.1:8890/fetch",
+            false,
+            &endpoints
+        )
+        .is_ok());
+        assert!(validate_url_with_endpoints(
+            "http://127.0.0.1:8891/fetch",
+            false,
+            &endpoints
+        )
+        .is_err());
+        assert!(validate_url_with_endpoints(
+            "http://127.0.0.1:8888/fetch",
+            false,
+            &endpoints
+        )
+        .is_err());
+        assert!(validate_url_with_policy("https://www.reddit.com/r/rust/", false).is_ok());
     }
 
     #[test]

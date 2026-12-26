@@ -461,6 +461,200 @@ pub fn code_outline(path: &str, max_depth: Option<usize>) -> Result<String, Stri
     }
 }
 
+/// Locate a symbol declaration (`fn`, `struct`, `enum`, `trait`, `impl`,
+/// `class`, `def`, `const`, `static`, `type`, ...) in a source file and return
+/// its inclusive 1-based line range.
+pub fn find_symbol_range(
+    path: &str,
+    content: &str,
+    symbol: &str,
+) -> Result<(usize, usize), String> {
+    let target = symbol.trim();
+    if target.is_empty() {
+        return Err("Missing field: symbol".to_string());
+    }
+    let syntax = syntax_for_path(Path::new(path), content);
+    let lines: Vec<&str> = content.lines().collect();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+
+    for entry in parse_outline(content, syntax) {
+        let matched = if entry.kind == ItemKind::Impl {
+            signature_mentions_ident(&entry.signature, target)
+        } else {
+            entry.name.as_deref() == Some(target)
+        };
+        if matched {
+            matches.push((entry.start, entry.end));
+        }
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(name) = extra_declaration_name(trimmed) {
+            if name == target {
+                let end = statement_definition_end(&lines, idx) + 1;
+                matches.push((idx + 1, end.max(idx + 1)));
+            }
+        }
+    }
+
+    matches.sort_by_key(|(start, _)| *start);
+    matches
+        .first()
+        .copied()
+        .ok_or_else(|| format!("Symbol '{}' not found in {}", target, path))
+}
+
+fn signature_mentions_ident(signature: &str, target: &str) -> bool {
+    signature
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .any(|token| token == target)
+}
+
+fn extra_declaration_name(trimmed: &str) -> Option<String> {
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    let mut rest = trimmed;
+    loop {
+        if let Some(after) = strip_pub(rest) {
+            rest = after;
+            continue;
+        }
+        let mut progressed = false;
+        for modifier in [
+            "export",
+            "public",
+            "private",
+            "protected",
+            "declare",
+            "default",
+            "final",
+            "abstract",
+            "readonly",
+            "async",
+            "unsafe",
+            "inline",
+            "virtual",
+            "override",
+        ] {
+            if let Some(after) = strip_prefix_word(rest, modifier) {
+                rest = after;
+                progressed = true;
+                break;
+            }
+        }
+        if progressed {
+            continue;
+        }
+        if let Some(after) = strip_prefix_word(rest, "extern") {
+            let trimmed_after = after.trim_start();
+            if let Some(literal) = trimmed_after.strip_prefix('"') {
+                if let Some(end) = literal.find('"') {
+                    rest = literal[end + 1..].trim_start();
+                    continue;
+                }
+            }
+            rest = trimmed_after;
+            continue;
+        }
+        break;
+    }
+    if let Some(after) = keyword_after(rest, "const") {
+        let after = after.trim_start();
+        if strip_prefix_word(after, "fn").is_some() {
+            return None;
+        }
+        return take_ident(after);
+    }
+    if let Some(after) = keyword_after(rest, "static") {
+        let after = after.trim_start();
+        let after = strip_prefix_word(after, "mut").unwrap_or(after);
+        return take_ident(after);
+    }
+    if let Some(after) = keyword_after(rest, "type") {
+        return take_ident(after);
+    }
+    None
+}
+
+fn statement_definition_end(lines: &[&str], start: usize) -> usize {
+    let limit = (start + 80).min(lines.len());
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut in_block_comment = false;
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    let mut braces = 0i32;
+    let mut saw_braces = false;
+    for (j, line) in lines.iter().enumerate().take(limit).skip(start) {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block_comment {
+                if i + 1 < bytes.len() && b == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' | b'`' => quote = Some(b),
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                b'[' => brackets += 1,
+                b']' => brackets -= 1,
+                b'{' => {
+                    braces += 1;
+                    saw_braces = true;
+                }
+                b'}' => braces -= 1,
+                b';' if parens <= 0 && brackets <= 0 && braces <= 0 => return j,
+                _ => {}
+            }
+            i += 1;
+        }
+        if j > start
+            && quote.is_none()
+            && !in_block_comment
+            && saw_braces
+            && parens <= 0
+            && brackets <= 0
+            && braces <= 0
+        {
+            return j;
+        }
+    }
+    start
+}
+
 fn outline_file_line(full: &Path, display: &str) -> Option<String> {
     let bytes = fs::read(full).ok()?;
     if bytes.contains(&0) {

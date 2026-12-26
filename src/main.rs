@@ -81,10 +81,13 @@ fn run_mcp_stdio_bridge(workers: TaskManager) {
 fn mcp_cmd_schema_hint() -> String {
     [
         "Single compact tMCP command string, e.g. <CMD>code_search { path: \"/repo\", query: \"0xdeadbeef\", mode: \"literal\", scope: \"refs\", refresh: true }</CMD>.",
-        "v0.3.4 signatures:",
+        "v0.3.7 signatures:",
         "- code_search { path: String, query: String, mode?: \"hybrid\"|\"literal\", scope?: \"all\"|\"defs\"|\"refs\", refresh?: Bool }",
+        "- read_file { path: String, start_line?: usize, end_line?: usize, symbol?: String } — symbol returns a fn/struct/enum/trait/impl/class/def/const/static/type body (<=3500B, continue hint); slices of ztmcp_web_*.md are wrapped as source=\"cached-web-page\".",
         "- web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>",
-        "- web_fetch { url: String, query: String } — query may start with \"list all ...\" (also \"all ...\", \"полный список ...\", \"все ...\") for the wider 14-line / 3200B list budget; 2 unique queries per URL in the 300s cache.",
+        "- web_fetch { url: String, query: String, full?: Bool } — 3 unique queries per URL in the 300s cache (4th rejected); query may start with \"list all ...\" (also \"all ...\", \"полный список ...\", \"все ...\") for the wider 14-line / 3200B list budget. full: true writes a wrapped ztmcp_web_*.md to /dev/shm (or .tmcp_tmp) and returns its absolute path + line-numbered heading TOC; repeated full is cached.",
+        "- load_cat { cat: \"mcp\" } then mcp_call { server: String, tool: String, args: JsonObj, filter: String }.",
+        "- Environment: ZTMCP_SPILL_BYTES (default 4200, min 1200), ZTMCP_FETCH_PROXY_URL (optional local curl_cffi sidecar, exact host:port allowlist).",
     ]
     .join("\n")
 }

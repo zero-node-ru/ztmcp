@@ -4,6 +4,18 @@ use std::path::Path;
 use uuid::Uuid;
 
 const SPILL_THRESHOLD_BYTES: usize = 4200;
+const MIN_SPILL_THRESHOLD_BYTES: usize = 1200;
+
+fn parse_spill_threshold(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|value| value.max(MIN_SPILL_THRESHOLD_BYTES))
+        .unwrap_or(SPILL_THRESHOLD_BYTES)
+}
+
+fn spill_threshold_bytes() -> usize {
+    let raw = std::env::var("ZTMCP_SPILL_BYTES").ok();
+    parse_spill_threshold(raw.as_deref())
+}
 
 pub struct LoopGuard {
     exact_history: HashSet<String>,
@@ -55,7 +67,8 @@ impl LoopGuard {
 }
 
 pub fn guard_output(output: &str) -> String {
-    if output.len() <= SPILL_THRESHOLD_BYTES {
+    let threshold = spill_threshold_bytes();
+    if output.len() <= threshold {
         return output.to_string();
     }
     let tmp_dir = std::env::current_dir()
@@ -74,7 +87,7 @@ pub fn guard_output(output: &str) -> String {
             tail
         )
     } else {
-        output.chars().take(SPILL_THRESHOLD_BYTES).collect()
+        output.chars().take(threshold).collect()
     }
 }
 
@@ -85,6 +98,47 @@ mod tests {
     #[test]
     fn spill_threshold_is_4200_bytes() {
         assert_eq!(SPILL_THRESHOLD_BYTES, 4200);
+    }
+
+    #[test]
+    fn spill_threshold_env_parses_and_clamps_to_1200() {
+        assert_eq!(parse_spill_threshold(None), 4200);
+        assert_eq!(parse_spill_threshold(Some("")), 4200);
+        assert_eq!(parse_spill_threshold(Some("invalid")), 4200);
+        assert_eq!(parse_spill_threshold(Some("2000")), 2000);
+        assert_eq!(parse_spill_threshold(Some("500")), 1200);
+    }
+
+    #[test]
+    fn spill_threshold_env_override_controls_guard_output() {
+        if std::env::var("ZTMCP_SPILL_CHILD").ok().as_deref() == Some("1") {
+            assert_eq!(spill_threshold_bytes(), 1500);
+            let kept = guard_output(&"a".repeat(1500));
+            assert!(!kept.contains("Output spilled"), "{kept}");
+            let spilled = guard_output(&"b".repeat(1501));
+            assert!(spilled.contains("Output spilled (1501 bytes)"), "{spilled}");
+            if let Some(path) = spilled
+                .lines()
+                .next()
+                .and_then(|line| line.split("-> ").nth(1))
+                .and_then(|rest| rest.split(" |").next())
+            {
+                let _ = fs::remove_file(path);
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "guard::tests::spill_threshold_env_override_controls_guard_output",
+                "--nocapture",
+            ])
+            .env("ZTMCP_SPILL_CHILD", "1")
+            .env("ZTMCP_SPILL_BYTES", "1500")
+            .status()
+            .expect("spawn isolated spill env test");
+        assert!(status.success(), "spill env child test failed");
     }
 
     #[test]

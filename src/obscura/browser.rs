@@ -2,7 +2,7 @@ use super::dom::{
     decode_html_entities, parse_html, sanitize_extracted_text, BlockKind, TextBlock,
 };
 use super::js::{extract_embedded_data_from_arena, EmbeddedData, EmbeddedKind};
-use super::net::{HttpClient, NetConfig};
+use super::net::{fetch_proxy_base_from_env, HttpClient, NetConfig};
 use super::profile::{default_profile_path, host_of, DomainProfiles};
 use crate::rag::pipeline::{
     build_index_from_stream, embed_dense_candidates, HashingEmbedder, RagIndex, RankedChunk,
@@ -10,9 +10,10 @@ use crate::rag::pipeline::{
 };
 use crate::rag::{tokenize, ArenaTextExtractor, ChunkEmbedder};
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
 pub struct BrowserSession {
@@ -22,6 +23,7 @@ pub struct BrowserSession {
     history: Vec<String>,
     embedder: Arc<dyn ChunkEmbedder>,
     render_url: Option<String>,
+    fetch_proxy_url: Option<String>,
     #[cfg(test)]
     reddit_host_override: Option<String>,
 }
@@ -298,7 +300,7 @@ pub struct AdaptiveFacts {
 /// In-RAM LRU cache of parsed pages and their chunk embeddings.
 const PAGE_CACHE_CAPACITY: usize = 8;
 const PAGE_CACHE_TTL: Duration = Duration::from_secs(300);
-const MAX_UNIQUE_QUERIES_PER_URL: usize = 2;
+const MAX_UNIQUE_QUERIES_PER_URL: usize = 3;
 
 #[derive(Clone)]
 struct PageCacheEntry {
@@ -338,7 +340,7 @@ impl PageCache {
 
     /// Admit a normalized query for `url`: identical repeats reuse the cache
     /// without spending an attempt, a new unique query is admitted up to the
-    /// 2-query window, and the third unique query is rejected.
+    /// 3-query window, and the fourth unique query is rejected.
     fn get_or_admit_query(&mut self, url: &str, query_key: &str) -> QueryAdmission {
         let now = Instant::now();
         let pos = match self.entries.iter().position(|(key, _)| key == url) {
@@ -481,6 +483,7 @@ impl BrowserSession {
             render_url: render_url
                 .map(|value| value.trim().trim_end_matches('/').to_string())
                 .filter(|value| !value.is_empty()),
+            fetch_proxy_url: fetch_proxy_base_from_env(),
             #[cfg(test)]
             reddit_host_override: None,
         })
@@ -563,6 +566,9 @@ impl BrowserSession {
 
     /// Fetch, parse DOM/JS and return a parsed page without filtering.
     pub async fn fetch_page(&mut self, url: &str) -> Result<ParsedPage, String> {
+        if let Some(proxy_base) = self.fetch_proxy_url.clone() {
+            return self.fetch_page_via_proxy(&proxy_base, url).await;
+        }
         let no_cookies = cookies_disabled_from_env();
         let host = host_of(url);
         let cookie_header = if no_cookies {
@@ -584,8 +590,15 @@ impl BrowserSession {
             let is_reddit_js_challenge =
                 is_reddit && reddit_js_challenge_params(&response.body).is_some();
             let arena = parse_html(&response.body);
-            let blocks = arena.extract_blocks();
-            let embedded = extract_embedded_data_from_arena(&arena);
+            let mut blocks = arena.extract_blocks();
+            let mut embedded = extract_embedded_data_from_arena(&arena);
+            if is_reddit {
+                let posts = extract_reddit_html_posts(&response.body);
+                if !posts.is_empty() {
+                    blocks = posts;
+                    embedded.clear();
+                }
+            }
             let page = ParsedPage {
                 final_url: response.final_url.clone(),
                 fetched_bytes: response.bytes_received,
@@ -627,12 +640,12 @@ impl BrowserSession {
             // otherwise public listings. Try the lightweight `.json` endpoint
             // before spending time on the optional browser renderer.
             if is_reddit {
-                if let Some(json_page) = self.try_reddit_json_fallback(url).await? {
+                if let Some(json_page) = self.try_reddit_json_fallback(url, None).await? {
                     self.history.push(json_page.final_url.clone());
                     return Ok(json_page);
                 }
                 if let Some(js_page) =
-                    self.try_reddit_js_challenge(url, &challenge_body).await?
+                    self.try_reddit_js_challenge(url, &challenge_body, None).await?
                 {
                     self.history.push(js_page.final_url.clone());
                     return Ok(js_page);
@@ -648,6 +661,165 @@ impl BrowserSession {
         let page = page_opt.expect("non-challenge response must build a parsed page");
         if needs_render_fallback(&page) {
             if let Some(rendered) = self.try_render_fallback(url).await? {
+                self.history.push(rendered.final_url.clone());
+                return Ok(rendered);
+            }
+        }
+        self.history.push(page.final_url.clone());
+        Ok(page)
+    }
+
+    async fn fetch_via_proxy(
+        &self,
+        proxy_base: &str,
+        target_url: &str,
+    ) -> Result<super::net::FetchResponse, String> {
+        // Always validate the target URL against the full anti-SSRF policy
+        // before asking the sidecar to fetch it.
+        super::net::validate_url(target_url)?;
+        let endpoint = format!("{}/fetch", proxy_base.trim_end_matches('/'));
+        let payload = serde_json::json!({ "url": target_url }).to_string();
+        let response = self.client.post_json(&endpoint, &payload).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(format!(
+                "fetch proxy HTTP {} for {}",
+                response.status, target_url
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(&response.body)
+            .map_err(|e| format!("fetch proxy returned invalid JSON for {}: {}", target_url, e))?;
+        if let Some(error) = value.get("error").and_then(|item| item.as_str()) {
+            return Err(format!("fetch proxy error for {}: {}", target_url, error));
+        }
+        let status = value
+            .get("status")
+            .and_then(|item| item.as_u64())
+            .ok_or_else(|| format!("fetch proxy returned no status for {}", target_url))?
+            as u16;
+        let html = value
+            .get("html")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string();
+        let final_url = value
+            .get("url")
+            .and_then(|item| item.as_str())
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .unwrap_or(target_url)
+            .to_string();
+        let bytes_received = value
+            .get("bytes_received")
+            .and_then(|item| item.as_u64())
+            .map(|value| value as usize)
+            .unwrap_or(html.len());
+        let truncated = value
+            .get("truncated")
+            .and_then(|item| item.as_bool())
+            .unwrap_or(response.truncated);
+        Ok(super::net::FetchResponse {
+            final_url,
+            status,
+            content_type: None,
+            body: html,
+            bytes_received,
+            truncated,
+            set_cookies: Vec::new(),
+        })
+    }
+
+    async fn fetch_page_via_proxy(
+        &mut self,
+        proxy_base: &str,
+        target_url: &str,
+    ) -> Result<ParsedPage, String> {
+        let response = self.fetch_via_proxy(proxy_base, target_url).await?;
+        let is_reddit = self.is_reddit_target(&host_of(target_url));
+        let mut page_opt: Option<ParsedPage> = None;
+        let mut challenge = false;
+        let mut challenge_body = String::new();
+
+        if (200..300).contains(&response.status) {
+            let is_reddit_js_challenge =
+                is_reddit && reddit_js_challenge_params(&response.body).is_some();
+            let arena = parse_html(&response.body);
+            let mut blocks = arena.extract_blocks();
+            let mut embedded = extract_embedded_data_from_arena(&arena);
+            if is_reddit {
+                let posts = extract_reddit_html_posts(&response.body);
+                if !posts.is_empty() {
+                    blocks = posts;
+                    embedded.clear();
+                }
+            }
+            let page = ParsedPage {
+                final_url: response.final_url.clone(),
+                fetched_bytes: response.bytes_received.max(response.body.len()),
+                truncated: response.truncated,
+                blocks,
+                embedded,
+            };
+            if is_reddit_js_challenge
+                || (looks_like_antibot_challenge(&response.body)
+                    && prose_char_count(&page) < ANTIBOT_PROSE_MAX_CHARS)
+            {
+                challenge = true;
+                challenge_body = response.body.clone();
+            } else {
+                page_opt = Some(page);
+            }
+        } else if response.status == 403 {
+            if is_reddit || looks_like_antibot_challenge(&response.body) {
+                challenge = true;
+                challenge_body = response.body.clone();
+            } else if let Some(rendered) = self.try_render_fallback(target_url).await? {
+                self.history.push(rendered.final_url.clone());
+                return Ok(rendered);
+            } else {
+                return Err(format!(
+                    "web_fetch HTTP {} for {}",
+                    response.status, response.final_url
+                ));
+            }
+        } else {
+            return Err(format!(
+                "web_fetch HTTP {} for {}",
+                response.status, response.final_url
+            ));
+        }
+
+        if challenge {
+            // Reuse the same Reddit fallbacks as the direct transport; route
+            // them through the sidecar so its in-RAM cookie jar persists the
+            // challenge solution for the domain.
+            if is_reddit {
+                if let Some(json_page) =
+                    self.try_reddit_json_fallback(target_url, Some(proxy_base)).await?
+                {
+                    self.history.push(json_page.final_url.clone());
+                    return Ok(json_page);
+                }
+                if let Some(js_page) = self
+                    .try_reddit_js_challenge(target_url, &challenge_body, Some(proxy_base))
+                    .await?
+                {
+                    self.history.push(js_page.final_url.clone());
+                    return Ok(js_page);
+                }
+            }
+            if let Some(rendered) = self.try_render_fallback(target_url).await? {
+                self.history.push(rendered.final_url.clone());
+                return Ok(rendered);
+            }
+            return Err(ANTI_BOT_ERROR.to_string());
+        }
+
+        let page = page_opt.expect("non-challenge response must build a parsed page");
+        if page.blocks.is_empty() && page.embedded.is_empty() {
+            return Err("web_fetch: no readable text extracted".to_string());
+        }
+        if needs_render_fallback(&page) {
+            if let Some(rendered) = self.try_render_fallback(target_url).await? {
                 self.history.push(rendered.final_url.clone());
                 return Ok(rendered);
             }
@@ -677,26 +849,34 @@ impl BrowserSession {
     async fn try_reddit_json_fallback(
         &self,
         target_url: &str,
+        proxy_base: Option<&str>,
     ) -> Result<Option<ParsedPage>, String> {
         let Some(json_url) = self.reddit_json_url_for(target_url) else {
             return Ok(None);
         };
-        let cookie_header = if cookies_disabled_from_env() {
-            None
+        let response = if let Some(proxy_base) = proxy_base {
+            match self.fetch_via_proxy(proxy_base, &json_url).await {
+                Ok(response) => response,
+                Err(_) => return Ok(None),
+            }
         } else {
-            self.cookie_header(&host_of(&json_url))
-        };
-        let response = match self
-            .client
-            .fetch_with_user_agent(
-                &json_url,
-                cookie_header.as_deref(),
-                Some(REDDIT_JSON_USER_AGENT),
-            )
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => return Ok(None),
+            let cookie_header = if cookies_disabled_from_env() {
+                None
+            } else {
+                self.cookie_header(&host_of(&json_url))
+            };
+            match self
+                .client
+                .fetch_with_user_agent(
+                    &json_url,
+                    cookie_header.as_deref(),
+                    Some(REDDIT_JSON_USER_AGENT),
+                )
+                .await
+            {
+                Ok(response) => response,
+                Err(_) => return Ok(None),
+            }
         };
         if !(200..300).contains(&response.status) {
             return Ok(None);
@@ -713,6 +893,7 @@ impl BrowserSession {
         &mut self,
         target_url: &str,
         challenge_html: &str,
+        proxy_base: Option<&str>,
     ) -> Result<Option<ParsedPage>, String> {
         let Some((solution, jsc_token)) = reddit_js_challenge_params(challenge_html) else {
             return Ok(None);
@@ -722,22 +903,30 @@ impl BrowserSession {
         else {
             return Ok(None);
         };
-        let cookie_header = if cookies_disabled_from_env() {
-            None
+        let response = if let Some(proxy_base) = proxy_base {
+            match self.fetch_via_proxy(proxy_base, &solved_url).await {
+                Ok(response) => response,
+                Err(_) => return Ok(None),
+            }
         } else {
-            self.cookie_header(&host_of(target_url))
+            let cookie_header = if cookies_disabled_from_env() {
+                None
+            } else {
+                self.cookie_header(&host_of(target_url))
+            };
+            let response = match self
+                .client
+                .fetch_with_user_agent(&solved_url, cookie_header.as_deref(), None)
+                .await
+            {
+                Ok(response) => response,
+                Err(_) => return Ok(None),
+            };
+            if !cookies_disabled_from_env() {
+                self.store_cookies(&response.set_cookies, &response.final_url);
+            }
+            response
         };
-        let response = match self
-            .client
-            .fetch_with_user_agent(&solved_url, cookie_header.as_deref(), None)
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => return Ok(None),
-        };
-        if !cookies_disabled_from_env() {
-            self.store_cookies(&response.set_cookies, &response.final_url);
-        }
         if !(200..300).contains(&response.status)
             || reddit_js_challenge_params(&response.body).is_some()
             || looks_like_antibot_challenge(&response.body)
@@ -904,6 +1093,193 @@ pub fn fetch_and_filter_blocking(url: &str, query: &str) -> Result<String, Strin
     })?
 }
 
+const WEB_DOC_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const WEB_DOC_PREFIX: &str = "ztmcp_web_";
+const WEB_DOC_SUFFIX: &str = ".md";
+
+#[derive(Clone)]
+struct FullDocumentCacheEntry {
+    url: String,
+    path: String,
+    toc: String,
+    created_at: Instant,
+}
+
+static FULL_DOCUMENT_CACHE: OnceLock<Mutex<Vec<FullDocumentCacheEntry>>> = OnceLock::new();
+
+fn full_document_cache() -> &'static Mutex<Vec<FullDocumentCacheEntry>> {
+    FULL_DOCUMENT_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn format_full_document_reply(path: &str, toc: &str) -> String {
+    format!("{}\nTOC:\n{}", path, toc)
+}
+
+fn cached_full_document(url: &str) -> Option<String> {
+    let now = Instant::now();
+    let mut cache = full_document_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pos = cache.iter().position(|entry| entry.url == url)?;
+    let fresh = now.duration_since(cache[pos].created_at) <= PAGE_CACHE_TTL
+        && Path::new(&cache[pos].path).is_file();
+    if !fresh {
+        cache.remove(pos);
+        return None;
+    }
+    let entry = cache.remove(pos);
+    let reply = format_full_document_reply(&entry.path, &entry.toc);
+    cache.push(entry);
+    Some(reply)
+}
+
+fn store_full_document(url: &str, path: &str, toc: &str) {
+    let mut cache = full_document_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|entry| entry.url != url);
+    cache.push(FullDocumentCacheEntry {
+        url: url.to_string(),
+        path: path.to_string(),
+        toc: toc.to_string(),
+        created_at: Instant::now(),
+    });
+    while cache.len() > PAGE_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+}
+
+fn is_web_document_name(name: &str) -> bool {
+    name.starts_with(WEB_DOC_PREFIX) && name.ends_with(WEB_DOC_SUFFIX)
+}
+
+fn cleanup_stale_web_docs_in(dir: &Path, max_age: Duration) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_web_document_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if stale {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn cleanup_stale_web_documents() {
+    cleanup_stale_web_docs_in(Path::new("/dev/shm"), WEB_DOC_MAX_AGE);
+    if let Ok(cwd) = std::env::current_dir() {
+        cleanup_stale_web_docs_in(&cwd.join(".tmcp_tmp"), WEB_DOC_MAX_AGE);
+    }
+}
+
+fn save_web_document(content: &str) -> Result<String, String> {
+    cleanup_stale_web_documents();
+    let filename = format!("{}{}{}", WEB_DOC_PREFIX, uuid::Uuid::new_v4(), WEB_DOC_SUFFIX);
+    let shm = PathBuf::from("/dev/shm");
+    if shm.is_dir() {
+        let path = shm.join(&filename);
+        if fs::write(&path, content).is_ok() {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cwd unavailable: {}", e))?;
+    let dir = cwd.join(".tmcp_tmp");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    let path = dir.join(filename);
+    fs::write(&path, content).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let absolute = fs::canonicalize(&path).unwrap_or(path);
+    Ok(absolute.to_string_lossy().into_owned())
+}
+
+fn markdown_heading(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if rest.starts_with(' ') && !rest.trim().is_empty() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn build_web_document_toc(content: &str) -> String {
+    let mut lines = Vec::new();
+    let mut in_fence = false;
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(heading) = markdown_heading(line) {
+            lines.push(format!("L{}: {}", idx + 1, heading));
+        }
+    }
+    if lines.is_empty() {
+        "(no headings)".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn full_document_markdown(page: &ParsedPage) -> Result<String, String> {
+    let items = page.stream_items();
+    if items.is_empty() {
+        return Err("web_fetch: no readable text extracted".to_string());
+    }
+    let body = items.join("\n\n");
+    Ok(crate::obscura::dom::sanitize_extracted_text(&body))
+}
+
+/// Fetch a page into a full cleaned Markdown document stored in shared RAM
+/// (`/dev/shm`) or `.tmcp_tmp`, wrapped in `<untrusted_web_content>`, and
+/// return only its absolute path plus a line-numbered heading TOC. Repeated
+/// calls for the same URL within the 300 s cache window are instant and do
+/// not consume any `web_fetch` unique-query attempt.
+pub fn fetch_full_document_blocking(url: &str) -> Result<String, String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("Missing field: url".to_string());
+    }
+    if let Some(cached) = cached_full_document(&url) {
+        return Ok(cached);
+    }
+    block_on(async move {
+        let mut session = BrowserSession::new()?;
+        let page = session.fetch_page(&url).await?;
+        let markdown = full_document_markdown(&page)?;
+        let wrapped = wrap_untrusted_web_content(&page.final_url, &markdown);
+        let path = save_web_document(&wrapped)?;
+        let toc = build_web_document_toc(&wrapped);
+        store_full_document(&url, &path, &toc);
+        Ok(format_full_document_reply(&path, &toc))
+    })?
+}
+
 /// Stream parsed blocks/embedded JS data via mpsc into the BM25+RRF RAG filter.
 pub async fn filter_page(
     page: &ParsedPage,
@@ -1025,7 +1401,7 @@ async fn load_or_build_cached_index(
     match admission {
         QueryAdmission::LimitReached => {
             return Err(format!(
-                "web_fetch unique-query limit reached for {} (2/2 in current 300s cache window). Answer from already returned facts, check another URL, or retry after cache expiry.",
+                "web_fetch unique-query limit reached for {} (3/3 in current 300s cache window). Answer from already returned facts, check another URL, or retry after cache expiry.",
                 url
             ));
         }
@@ -2133,7 +2509,7 @@ mod tests {
     }
 
     #[test]
-    fn page_cache_limits_two_unique_queries_and_resets_on_ttl() {
+    fn page_cache_limits_three_unique_queries_and_resets_on_ttl() {
         let mut cache = PageCache::default();
         let url = "https://example.test/query-limit";
         let page = parsed_from_html(url, "<html><body><p>cache</p></body></html>");
@@ -2158,13 +2534,17 @@ mod tests {
         ));
         assert!(matches!(
             cache.get_or_admit_query(url, &normalize_cache_query("gamma temperature")),
+            QueryAdmission::Cached(_)
+        ));
+        assert!(matches!(
+            cache.get_or_admit_query(url, &normalize_cache_query("delta humidity")),
             QueryAdmission::LimitReached
         ));
         if let Some((_, entry)) = cache.entries.iter_mut().find(|(key, _)| key == url) {
             entry.fetched_at = Instant::now() - Duration::from_secs(301);
         }
         assert!(matches!(
-            cache.get_or_admit_query(url, &normalize_cache_query("gamma temperature")),
+            cache.get_or_admit_query(url, &normalize_cache_query("delta humidity")),
             QueryAdmission::Fetch
         ));
         assert!(cache.get(url).is_none());
@@ -2246,18 +2626,28 @@ mod tests {
         .unwrap();
         assert!(repeat2.contains("Alpha"), "{repeat2}");
 
-        // Third unique query is rejected with the exact warning text.
+        // Third unique query is admitted from the cached page without a refetch.
         let url5 = url.clone();
         let third = tokio::task::spawn_blocking(move || {
             fetch_and_filter_blocking(&url5, "gamma humidity details")
         })
         .await
+        .unwrap()
         .unwrap();
-        let err = third.expect_err("third unique query must be rejected");
+        assert!(third.contains("Gamma"), "{third}");
+
+        // Fourth unique query is rejected with the exact warning text.
+        let url6 = url.clone();
+        let fourth = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&url6, "delta wind details")
+        })
+        .await
+        .unwrap();
+        let err = fourth.expect_err("fourth unique query must be rejected");
         assert_eq!(
             err,
             format!(
-                "web_fetch unique-query limit reached for {} (2/2 in current 300s cache window). Answer from already returned facts, check another URL, or retry after cache expiry.",
+                "web_fetch unique-query limit reached for {} (3/3 in current 300s cache window). Answer from already returned facts, check another URL, or retry after cache expiry.",
                 url
             )
         );
@@ -2832,6 +3222,350 @@ mod tests {
             "web_fetch: target blocked by anti-bot challenge (CAPTCHA/WAF); use web_search or another source"
         );
         let _ = handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_web_fetch_saves_wrapped_document_caches_and_read_file_wraps_slice() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_srv = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    break;
+                };
+                requests_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_full_request(&mut socket).await;
+                let body = "<html><body><h1>Full Title</h1><p>Intro alpha fact about sensors.</p><h2>Section One</h2><p>Battery detail about temperature.</p><h2>Section Two</h2><p>Pressure detail about humidity.</p></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{}/full-page", addr);
+        let first_cmd = format!(
+            "web_fetch {{ url: \"{}\", query: \"anything\", full: true }}",
+            url
+        );
+        let first = tokio::task::spawn_blocking(move || {
+            crate::tools::execute_command(&first_cmd, &crate::worker::TaskManager::default())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let path = first.lines().next().unwrap_or("").trim().to_string();
+        assert!(path.starts_with('/'), "expected absolute path: {first}");
+        let file_name = Path::new(&path).file_name().unwrap().to_string_lossy();
+        assert!(file_name.starts_with("ztmcp_web_") && file_name.ends_with(".md"), "{path}");
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "first full fetch must download once"
+        );
+
+        let saved = std::fs::read_to_string(&path).expect("read full web doc");
+        assert!(
+            saved.starts_with(&format!("<untrusted_web_content source=\"{}\">", url)),
+            "{saved}"
+        );
+        assert!(saved.ends_with("</untrusted_web_content>"), "{saved}");
+        assert!(saved.contains("# Full Title"), "{saved}");
+        assert!(saved.contains("## Section One"), "{saved}");
+        assert!(saved.contains("Pressure detail about humidity."), "{saved}");
+        assert!(!saved.contains("<h1>"), "raw HTML leaked: {saved}");
+        let title_line = saved
+            .lines()
+            .position(|line| line == "# Full Title")
+            .map(|idx| idx + 1)
+            .expect("title heading line");
+        let section_line = saved
+            .lines()
+            .position(|line| line == "## Section One")
+            .map(|idx| idx + 1)
+            .expect("section heading line");
+        assert!(
+            first.contains(&format!("L{}: # Full Title", title_line)),
+            "{first}"
+        );
+        assert!(
+            first.contains(&format!("L{}: ## Section One", section_line)),
+            "{first}"
+        );
+        assert!(!first.contains("<untrusted_web_content"), "full reply must be path + TOC only: {first}");
+
+        let second_cmd = format!(
+            "web_fetch {{ url: \"{}\", query: \"different\", full: true }}",
+            url
+        );
+        let second = tokio::task::spawn_blocking(move || {
+            crate::tools::execute_command(&second_cmd, &crate::worker::TaskManager::default())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "repeated full fetch in the 300s cache window must not hit the network"
+        );
+
+        let read_cmd = format!(
+            "read_file {{ path: \"{}\", start_line: 2, end_line: 5 }}",
+            path
+        );
+        let slice = tokio::task::spawn_blocking(move || {
+            crate::tools::execute_command(&read_cmd, &crate::worker::TaskManager::default())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            slice.starts_with("<untrusted_web_content source=\"cached-web-page\">"),
+            "{slice}"
+        );
+        assert!(slice.contains(&format!("2: # Full Title")), "{slice}");
+        assert!(slice.trim_end().ends_with("</untrusted_web_content>"), "{slice}");
+        let _ = std::fs::remove_file(&path);
+
+        // A full fetch must not consume any of the 3 unique query attempts.
+        for query in [
+            "intro alpha sensors",
+            "section battery temperature",
+            "section pressure humidity",
+        ] {
+            let q = query.to_string();
+            let u = url.clone();
+            let out = tokio::task::spawn_blocking(move || {
+                fetch_and_filter_blocking(&u, &q)
+            })
+            .await
+            .unwrap()
+            .unwrap_or_else(|err| panic!("query '{}' must remain allowed: {}", query, err));
+            assert!(!out.is_empty(), "{out}");
+        }
+        let u = url.clone();
+        let fourth = tokio::task::spawn_blocking(move || {
+            fetch_and_filter_blocking(&u, "fourth unique query")
+        })
+        .await
+        .unwrap();
+        assert!(
+            fourth.expect_err("4th unique query must still be rejected").contains("3/3"),
+            "expected 3/3 limit warning"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn proxy_fetch_routes_through_sidecar_and_keeps_ssrf_validation() {
+        if std::env::var("ZTMCP_PROXY_CHILD").ok().as_deref() == Some("1") {
+            let target = std::env::var("ZTMCP_PROXY_TARGET").unwrap();
+            let out = fetch_and_filter_blocking(&target, "proxy sensor calibration")
+                .expect("proxy fetch must succeed");
+            assert!(
+                out.contains(&format!(
+                    "<untrusted_web_content source=\"{}\">",
+                    target
+                )),
+                "{out}"
+            );
+            assert!(out.contains("Proxy Page"), "{out}");
+            assert!(out.contains("Proxy sensor calibration facts"), "{out}");
+            assert!(!out.contains("<h1>"), "raw HTML leaked: {out}");
+            assert!(out.contains("</untrusted_web_content>"), "{out}");
+
+            let blocked = fetch_and_filter_blocking("http://192.168.1.1/private", "secret")
+                .expect_err("private target must fail validation before proxy POST");
+            assert!(blocked.contains("blocked"), "{blocked}");
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (addr, server) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    listener.accept(),
+                )
+                .await
+                .expect("proxy server accept timed out")
+                .unwrap();
+                let request = read_full_request(&mut socket).await;
+                assert!(request.starts_with("POST /fetch "), "{request}");
+                assert!(
+                    request.contains("https://example.test/proxy-target"),
+                    "{request}"
+                );
+                let body = serde_json::json!({
+                    "status": 200,
+                    "html": "<html><body><h1>Proxy Page</h1><p>Proxy sensor calibration facts about temperatures and batteries.</p></body></html>"
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+                request
+            });
+            (addr, server)
+        });
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "obscura::browser::tests::proxy_fetch_routes_through_sidecar_and_keeps_ssrf_validation",
+                "--nocapture",
+            ])
+            .env("ZTMCP_PROXY_CHILD", "1")
+            .env("ZTMCP_FETCH_PROXY_URL", format!("http://{}", addr))
+            .env("ZTMCP_PROXY_TARGET", "https://example.test/proxy-target")
+            .status()
+            .expect("spawn isolated proxy child test");
+        assert!(status.success(), "proxy child test failed");
+        let request = rt.block_on(server).unwrap();
+        assert!(request.contains("\"url\""), "{request}");
+    }
+
+    #[test]
+    fn proxy_fetch_solves_reddit_js_challenge_through_sidecar() {
+        if std::env::var("ZTMCP_PROXY_REDDIT_CHILD").ok().as_deref() == Some("1") {
+            let out = fetch_and_filter_blocking(
+                "https://www.reddit.com/r/rust/",
+                "proxy reddit post",
+            )
+            .expect("proxied Reddit challenge fallback must succeed");
+            assert!(
+                out.contains("<untrusted_web_content source=\"https://www.reddit.com/r/rust/\">"),
+                "{out}"
+            );
+            assert!(out.contains("Proxy Reddit Post"), "{out}");
+            assert!(out.contains("ferris"), "{out}");
+            assert!(out.ends_with("</untrusted_web_content>"), "{out}");
+            assert!(!out.contains("<shreddit-post"), "raw HTML leaked: {out}");
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (addr, server) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                for _ in 0..3 {
+                    let (mut socket, _) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        listener.accept(),
+                    )
+                    .await
+                    .expect("mock proxy accept timed out")
+                    .unwrap();
+                    let request = read_full_request(&mut socket).await;
+                    let payload = if request.contains(".json?limit=25") {
+                        serde_json::json!({
+                            "status": 403,
+                            "url": "https://www.reddit.com/r/rust/.json?limit=25",
+                            "html": "<html><body>forbidden json</body></html>"
+                        })
+                    } else if request.contains("solution=a5d3066bc23f5a94a5d3066bc23f5a94") {
+                        serde_json::json!({
+                            "status": 200,
+                            "url": "https://www.reddit.com/r/rust/",
+                            "html": "<html><body><shreddit-post post-title=\"Proxy Reddit Post\" author=\"ferris\" score=\"77\" comment-count=\"5\" permalink=\"/r/rust/comments/x/proxy_reddit_post/\"></shreddit-post></body></html>"
+                        })
+                    } else {
+                        assert!(request.contains("https://www.reddit.com/r/rust/"), "{request}");
+                        serde_json::json!({
+                            "status": 200,
+                            "url": "https://www.reddit.com/r/rust/",
+                            "html": r#"<html><body><script>document.addEventListener("DOMContentLoaded",async function(){var n=(await(async e=>e+e)("a5d3066bc23f5a94"));});</script><form><input type="hidden" name="solution"/><input type="hidden" name="js_challenge" value="1"/><input type="hidden" name="jsc_token" value="token123"/></form></body></html>"#
+                        })
+                    };
+                    let body = payload.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    let _ = socket.shutdown().await;
+                    requests.push(request);
+                }
+                requests
+            });
+            (addr, server)
+        });
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "obscura::browser::tests::proxy_fetch_solves_reddit_js_challenge_through_sidecar",
+                "--nocapture",
+            ])
+            .env("ZTMCP_PROXY_REDDIT_CHILD", "1")
+            .env("ZTMCP_FETCH_PROXY_URL", format!("http://{}", addr))
+            .status()
+            .expect("spawn isolated proxied-reddit child test");
+        let requests = rt.block_on(server).unwrap();
+        assert!(status.success(), "proxied Reddit child test failed");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[1].contains(".json?limit=25"), "{:?}", requests[1]);
+        assert!(
+            requests[2].contains("solution=a5d3066bc23f5a94a5d3066bc23f5a94")
+                && requests[2].contains("js_challenge=1")
+                && requests[2].contains("jsc_token=token123"),
+            "{:?}",
+            requests[2]
+        );
+    }
+
+    #[test]
+    fn stale_web_documents_are_cleaned_after_sixty_minutes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ztmcp_web_cleanup_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("ztmcp_web_stale.md");
+        let fresh = dir.join("ztmcp_web_fresh.md");
+        let other = dir.join("notes.md");
+        for path in [&stale, &fresh, &other] {
+            std::fs::write(path, "content").unwrap();
+        }
+        let status = std::process::Command::new("touch")
+            .args(["-d", "61 minutes ago"])
+            .arg(&stale)
+            .status()
+            .expect("touch available");
+        assert!(status.success(), "touch failed");
+        cleanup_stale_web_docs_in(&dir, WEB_DOC_MAX_AGE);
+        assert!(!stale.exists(), "stale ztmcp_web_*.md must be removed");
+        assert!(fresh.exists(), "fresh ztmcp_web_*.md must be kept");
+        assert!(other.exists(), "non-web-document files must be kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
