@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
-const SPILL_THRESHOLD_BYTES: usize = 3600;
+const SPILL_THRESHOLD_BYTES: usize = 4200;
 
 pub struct LoopGuard {
     exact_history: HashSet<String>,
@@ -83,11 +83,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_output_keeps_up_to_3600_bytes_inline() {
+    fn spill_threshold_is_4200_bytes() {
+        assert_eq!(SPILL_THRESHOLD_BYTES, 4200);
+    }
+
+    #[test]
+    fn guard_output_keeps_3900_bytes_inline() {
+        let payload = "a".repeat(3900);
+        let out = guard_output(&payload);
+        assert_eq!(out.len(), 3900);
+        assert!(!out.contains("Output spilled"), "unexpected spill: {out}");
+    }
+
+    #[test]
+    fn guard_output_keeps_up_to_4200_bytes_inline() {
         let payload = "a".repeat(SPILL_THRESHOLD_BYTES);
         let out = guard_output(&payload);
         assert_eq!(out.len(), SPILL_THRESHOLD_BYTES);
         assert!(!out.contains("Output spilled"), "unexpected spill: {out}");
+    }
+
+    #[test]
+    fn guard_output_spills_over_4201_bytes() {
+        let payload = "b".repeat(4201);
+        let out = guard_output(&payload);
+        let expected = format!("Output spilled ({} bytes)", 4201);
+        assert!(out.contains(&expected), "{out}");
+        assert!(out.contains(".tmcp_tmp"), "{out}");
+        assert!(out.contains("--- HEAD ---"), "{out}");
+        assert!(out.contains("--- TAIL ---"), "{out}");
+        let path = out
+            .lines()
+            .next()
+            .and_then(|line| line.split("-> ").nth(1))
+            .and_then(|rest| rest.split(" |").next())
+            .unwrap_or("");
+        if !path.is_empty() {
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]
@@ -102,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_output_spills_over_3600_bytes() {
+    fn guard_output_spills_over_threshold_bytes() {
         let payload = "b".repeat(SPILL_THRESHOLD_BYTES + 1);
         let out = guard_output(&payload);
         let expected = format!("Output spilled ({} bytes)", SPILL_THRESHOLD_BYTES + 1);

@@ -25,7 +25,7 @@ Core BIOS Commands:
 
 Protocol Rules:
 1. Emit ONE tool call per turn wrapped strictly in <CMD>command { args }</CMD>. Do not wrap it in JSON; quote every string value, e.g. <CMD>code_search { path: "/repo", query: "checkpoint rollback" }</CMD>.
-2. Tool output >3.6KB is spilled to .tmcp_tmp/ and only a short preview + absolute path is returned; inspect slices with read_file using exactly that path (small ranges <=80 lines).
+2. Tool output >4.2KB is spilled to .tmcp_tmp/ and only a short preview + absolute path is returned; inspect slices with read_file using exactly that path (small ranges <=80 lines).
 3. web_fetch already extracts and ranks relevant facts from the page (DOM/JS, not raw HTML). For local code too: once you have 3-5 facts per question point, stop searching and synthesize the final answer immediately in <DONE>...</DONE>; do not keep issuing variants.
 4. If a very large page returns only part of the required facts/numbers, you may make AT MOST ONE follow-up web_fetch for the same URL with different, more specific keywords: 2 unique queries per URL are allowed in the 300s RAM cache window (identical repeats are free from cache), and a 3rd unique query is rejected. For a full list, start the query with "list all".
 5. Answer only from tool results. Do not invent facts; state exact values and keep <DONE> concise.

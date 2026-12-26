@@ -444,10 +444,26 @@ impl HttpClient {
         url: &str,
         cookie_header: Option<&str>,
     ) -> Result<FetchResponse, String> {
+        self.fetch_with_user_agent(url, cookie_header, None).await
+    }
+
+    /// Fetch with an optional per-request User-Agent override (for example
+    /// Reddit's native `.json` endpoint). The target still passes the full
+    /// anti-SSRF URL policy and `SafeDnsResolver`.
+    pub async fn fetch_with_user_agent(
+        &self,
+        url: &str,
+        cookie_header: Option<&str>,
+        user_agent_override: Option<&str>,
+    ) -> Result<FetchResponse, String> {
         let parsed = validate_url(url)?;
         let request_host = parsed.host_str().unwrap_or("").to_string();
         let is_wikimedia = is_wikimedia_host(&request_host);
-        let user_agent = user_agent_for_host(&request_host);
+        let user_agent = user_agent_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| user_agent_for_host(&request_host));
         let mut request = self
             .client
             .get(parsed)
