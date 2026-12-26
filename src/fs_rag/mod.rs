@@ -505,6 +505,117 @@ pub fn find_symbol_range(
         .ok_or_else(|| format!("Symbol '{}' not found in {}", target, path))
 }
 
+fn collect_symbol_candidates(content: &str, syntax: Syntax) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in parse_outline(content, syntax) {
+        let name = if let Some(name) = entry.name.clone() {
+            Some(name)
+        } else if entry.kind == ItemKind::Impl {
+            impl_target_name(&entry.signature)
+        } else {
+            None
+        };
+        if let Some(name) = name {
+            if !name.is_empty() && seen.insert(name.clone()) {
+                out.push((name, entry.start));
+            }
+        }
+    }
+    for (idx, line) in content.lines().enumerate() {
+        if let Some(name) = extra_declaration_name(line.trim_start()) {
+            if !name.is_empty() && seen.insert(name.clone()) {
+                out.push((name, idx + 1));
+            }
+        }
+    }
+    out
+}
+
+fn impl_target_name(signature: &str) -> Option<String> {
+    let rest = keyword_after(signature.trim_start(), "impl")?;
+    let rest = skip_angle_generics(rest.trim_start());
+    let target = rest.split_once(" for ").map(|(_, after)| after).unwrap_or(rest);
+    take_ident(target.trim_start())
+}
+
+fn skip_angle_generics(mut rest: &str) -> &str {
+    if !rest.starts_with('<') {
+        return rest;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    rest = &rest[idx + 1..];
+                    return rest.trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    rest
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(curr[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn common_prefix_len(a_lower: &str, b_lower: &str) -> usize {
+    a_lower
+        .chars()
+        .zip(b_lower.chars())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Rank nearby symbol names for a failed `read_file { symbol }` lookup:
+/// case-insensitive substring matches first, then common-prefix/Levenshtein
+/// closeness; returns at most 5 `(name, declaration_line)` pairs.
+pub fn suggest_symbols(path: &str, content: &str, symbol: &str) -> Vec<(String, usize)> {
+    let target = symbol.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let syntax = syntax_for_path(Path::new(path), content);
+    let mut candidates = collect_symbol_candidates(content, syntax);
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let target_lower = target.to_lowercase();
+    candidates.sort_by_key(|(name, line)| {
+        let lower = name.to_lowercase();
+        let substring = lower.contains(&target_lower) || target_lower.contains(&lower);
+        let prefix = common_prefix_len(&lower, &target_lower);
+        let distance = edit_distance(&lower, &target_lower);
+        (
+            !substring,
+            std::cmp::Reverse(prefix),
+            distance,
+            lower.len().abs_diff(target_lower.len()),
+            lower,
+            *line,
+        )
+    });
+    candidates.truncate(5);
+    candidates
+}
+
 fn signature_mentions_ident(signature: &str, target: &str) -> bool {
     signature
         .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))

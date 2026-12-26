@@ -39,7 +39,23 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
             {
-                let (start, end) = crate::fs_rag::find_symbol_range(&path, &content, &symbol)?;
+                let (start, end) = match crate::fs_rag::find_symbol_range(&path, &content, &symbol)
+                {
+                    Ok(range) => range,
+                    Err(err) => {
+                        let suggestions =
+                            crate::fs_rag::suggest_symbols(&path, &content, &symbol);
+                        if suggestions.is_empty() {
+                            return Err(err);
+                        }
+                        let list = suggestions
+                            .iter()
+                            .map(|(name, line)| format!("{} (L{})", name, line))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(format!("{}. Did you mean: {}?", err, list));
+                    }
+                };
                 read_file_window_with_limit(&content, start, end, READ_FILE_SYMBOL_MAX_BYTES)
             } else {
                 let start = extract_usize(args_str, "start_line").unwrap_or(1).max(1);
@@ -696,6 +712,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("not found"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_file_symbol_fuzzy_misspelling_suggests_candidates() {
+        let path = std::env::temp_dir().join(format!(
+            "ztmcp_symbol_fuzzy_{}.rs",
+            uuid::Uuid::new_v4()
+        ));
+        let body = "pub fn checkpoint_rollback() {}\npub fn checkpoint_restore() {}\npub fn restore_kv_cache() {}\n";
+        std::fs::write(&path, body).unwrap();
+        let workers = TaskManager::default();
+        let p = path.to_string_lossy();
+
+        let err = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"checkpoint_rolback\" }}", p),
+            &workers,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Did you mean:"),
+            "fuzzy lookup must list suggestions: {err}"
+        );
+        assert!(
+            err.contains("checkpoint_rollback (L1)"),
+            "closest substring candidate must lead the list: {err}"
+        );
+        let list = err.split("Did you mean: ").nth(1).unwrap_or("");
+        assert!(list.split(", ").count() <= 5, "too many suggestions: {err}");
+        assert!(list.matches(" (L").count() >= 2, "expected ranked candidates: {err}");
+
+        let err = execute_command(
+            &format!("read_file {{ path: \"{}\", symbol: \"Roleback\" }}", p),
+            &workers,
+        )
+        .unwrap_err();
+        assert!(err.contains("Did you mean:"), "{err}");
+        assert!(err.contains("checkpoint_rollback (L1)"), "{err}");
         let _ = std::fs::remove_file(&path);
     }
 

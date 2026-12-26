@@ -1,6 +1,6 @@
-# ztMCP — MCP Context Firewall & Zero-Text Agent Runtime
+# ztMCP (Zero-Token / Token-Efficient Model Context Protocol) — Context Firewall & Zero-Text Agent Runtime
 
-> **Status: v0.3.7 (multiline `run_cmd` parser, `read_file { symbol }`, `web_fetch { full: true }`, 3/3 unique queries, `ZTMCP_SPILL_BYTES`, and optional `ZTMCP_FETCH_PROXY_URL` curl_cffi sidecar) — Rust, MIT**
+> **Status: v0.3.8 (fuzzy `Did you mean` symbol suggestions, clean JSON endpoint hints, and clarified Zero-Token / Token-Efficient MCP branding on top of v0.3.7 multiline `run_cmd`, `read_file { symbol }`, `web_fetch { full: true }`, 3/3 unique queries, `ZTMCP_SPILL_BYTES`, and optional `ZTMCP_FETCH_PROXY_URL` curl_cffi sidecar) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
@@ -41,7 +41,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 
 - **4-layer `LoopGuard`:** exact duplicate detection, semantic/prefix repetition blocking, `A -> B -> A -> B` oscillation detection, and a circuit breaker after 3 consecutive tool errors. The breaker blocks one turn and then resets, so a malformed-argument streak cannot latch the session permanently.
 - **Configurable spill guard (`ZTMCP_SPILL_BYTES`):** default `4200` B, minimum `1200` B; oversized tool output is written to `.tmcp_tmp/<uuid>.out` and the model receives a short head/tail preview plus an **absolute path**.
-- **Bounded `read_file`:** normal line windows are capped at `3000` B; `read_file { path, symbol }` returns a matching declaration body up to `3500` B (`fn`, `struct`, `enum`, `trait`, `impl`, `class`, `def`, `const`, `static`, `type`). Both end with `[read_file truncated at line N; continue with start_line: N+1]`. Slices of `ztmcp_web_*.md` files are wrapped in `<untrusted_web_content source="cached-web-page">`.
+- **Bounded `read_file`:** normal line windows are capped at `3000` B; `read_file { path, symbol }` returns a matching declaration body up to `3500` B (`fn`, `struct`, `enum`, `trait`, `impl`, `class`, `def`, `const`, `static`, `type`). Both end with `[read_file truncated at line N; continue with start_line: N+1]`. When `symbol` is not an exact match (`v0.3.8`), the error lists up to 5 nearest candidates as `Did you mean: sym1 (L12), sym2 (L45), ...?` (case-insensitive substring matches first, then common prefix/Levenshtein distance), so the model retries with the right name immediately. Slices of `ztmcp_web_*.md` files are wrapped in `<untrusted_web_content source="cached-web-page">`.
 - **Adaptive reply budget:** compact pages use `5` chunks / `1500 B`; heavy pages, large domains or multi-aspect queries use `9` chunks / `3000 B`.
 - **Per-host domain profile:** the chosen mode is cached in `~/.cache/ztmcp/domain_profiles.json` (mode `0600`) and shown in the `web_fetch_zt` header as `budget=9/3000B`.
 - **Argument tolerance (`v0.3.7`):** the compact parser accepts quoted and unquoted scalar fields, escaped quotes (`\"`), nested `{}`/`[]`, `;`, and literal multiline strings inside `run_cmd { cmd: "..." }` (for example `python3 -c` or `awk` one-liners), so a multiline shell command does not degrade into `Unknown command`.
@@ -76,7 +76,7 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
   - identifier splitting for `camelCase` and `snake_case` (`LoopGuard` → `loop guard`, `PageCache` → `page cache`);
   - semantic reranking with the shared lazy `BAAI/bge-m3` embedder;
   - `rrf_fuse` over BM25 and dense cosine scores.
-- `read_file { path, symbol? }` (`v0.3.7`): pass `symbol` to jump directly to a declaration body (`fn`, `struct`, `enum`, `trait`, `impl`, `class`, `def`, `const`, `static`, `type`) with line numbers, capped at `3500` B and a continuation hint.
+- `read_file { path, symbol? }` (`v0.3.7`–`v0.3.8`): pass `symbol` to jump directly to a declaration body (`fn`, `struct`, `enum`, `trait`, `impl`, `class`, `def`, `const`, `static`, `type`) with line numbers, capped at `3500` B and a continuation hint. An unknown symbol returns `Did you mean: sym1 (L12), sym2 (L45), ...?` with up to 5 fuzzy candidates.
 - Indexing covers source files plus `.md`, `.toml`, `.yaml`, `.yml`, `.json`, `.proto`, and `Dockerfile`; lock files (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`) are skipped.
 - Per-path `FragmentCacheEntry` (LRU of 4 paths, validated by file count/bytes/mtime) stores fragments, the BM25 index and embeddings, so repeated searches do not rebuild the corpus or re-embed unchanged fragments. Successful `edit_file` calls automatically invalidate `FragmentCache` (`invalidate_fragment_cache()`), so the next search sees fresh content.
 - Without the `bge-m3` feature or model weights, the path remains pure-Rust BM25 with no external dependencies.
