@@ -1350,21 +1350,38 @@ pub fn normalize_button(button: Option<&str>) -> Result<&'static str, String> {
     }
 }
 
-/// Linux input button mapping for ydotool's `click` (1/2/3 style).
+/// Detect the pre-1.0 ydotool CLI (e.g. 0.1.8): it has no ydotoold socket,
+/// only relative mousemove, numeric `click 1|2|3`, and named `key` combos.
+fn ydotool_is_legacy() -> bool {
+    let Ok(outcome) = run_cli_strs("ydotool", &["help"], Duration::from_secs(2)) else {
+        return false;
+    };
+    let text = outcome.combined().to_ascii_lowercase();
+    if text.contains("ydotool_socket") || text.contains("ydotoold") {
+        return false;
+    }
+    text.contains("recorder")
+        || text.contains("usage: ydotool <cmd> <args>")
+        || (text.contains("available commands:") && !text.contains("debug"))
+}
+
+/// Legacy ydotool `click` button numbers: 1=left, 2=right, 3=middle.
 pub fn button_code(button: &str) -> Result<u32, String> {
     match normalize_button(Some(button))? {
         "left" | "double" => Ok(1),
-        "right" => Ok(3),
-        "middle" => Ok(2),
-        _ => Err(format!("Invalid button '{}'", button)),
+        "right" => Ok(2),
+        "middle" => Ok(3),
+        other => Err(format!("Invalid button '{}'", other)),
     }
 }
 
-fn button_code_legacy(button: &str) -> u32 {
-    match button {
-        "right" => 0xC1,
-        "middle" => 0xC2,
-        _ => 0xC0,
+/// Modern ydotool (1.x) click bitmasks: 0xC0=left, 0xC1=right, 0xC2=middle.
+pub fn modern_button_click_code(button: &str) -> Result<&'static str, String> {
+    match normalize_button(Some(button))? {
+        "left" | "double" => Ok("0xC0"),
+        "right" => Ok("0xC1"),
+        "middle" => Ok("0xC2"),
+        other => Err(format!("Invalid button '{}'", other)),
     }
 }
 
@@ -1376,57 +1393,151 @@ fn xdotool_button_name(button: &str) -> &'static str {
     }
 }
 
+/// Modern ydotool absolute pointer move + click. Older ydotool builds only
+/// have relative mousemove, so callers must gate this on `!ydotool_is_legacy()`.
 fn ydotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), String> {
-    let xs = x.to_string();
-    let ys = y.to_string();
-    let move_modern = run_cli(
+    let move_out = run_cli(
         "ydotool",
         &[
             "mousemove".to_string(),
             "--absolute".to_string(),
             "-x".to_string(),
-            xs.clone(),
+            x.to_string(),
             "-y".to_string(),
-            ys.clone(),
+            y.to_string(),
         ],
         INPUT_TIMEOUT,
     )?;
-    let moved = if cli_effective_ok(&move_modern) {
-        true
-    } else {
-        let move_simple = run_cli(
-            "ydotool",
-            &["mousemove".to_string(), xs, ys],
-            INPUT_TIMEOUT,
-        )?;
-        cli_effective_ok(&move_simple)
-    };
-    if !moved {
-        return Err("ydotool mousemove failed".to_string());
+    if !cli_effective_ok(&move_out) {
+        return Err(format!(
+            "ydotool absolute mousemove failed: {}",
+            move_out.combined()
+        ));
     }
-    let code = button_code(button)?.to_string();
+    let click_arg = modern_button_click_code(button)?.to_string();
     let repeats = if button == "double" { 2 } else { 1 };
     for _ in 0..repeats {
-        let click_cmd = format!("ydotool click {}", code);
         let click = run_cli(
             "ydotool",
-            &["click".to_string(), code.clone()],
+            &["click".to_string(), click_arg.clone()],
             INPUT_TIMEOUT,
         )?;
-        if cli_effective_ok(&click) {
-            continue;
-        }
-        let legacy = button_code_legacy(button).to_string();
-        let legacy_click = run_cli(
-            "ydotool",
-            &["click".to_string(), legacy],
-            INPUT_TIMEOUT,
-        )?;
-        if !cli_effective_ok(&legacy_click) {
-            return Err(format!("{} failed", click_cmd));
+        if !cli_effective_ok(&click) {
+            return Err(format!("ydotool click failed: {}", click.combined()));
         }
     }
     Ok(())
+}
+
+const ABS_CLICK_PY: &str = r#"
+import fcntl
+import os
+import struct
+import sys
+import time
+
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_ABSBIT = 0x40045567
+UI_DEV_SETUP = 0x405c5503
+UI_ABS_SETUP = 0x401c5504
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+EV_SYN = 0
+EV_KEY = 1
+EV_ABS = 3
+SYN_REPORT = 0
+ABS_X = 0
+ABS_Y = 1
+BTN_LEFT = 0x110
+BTN_RIGHT = 0x111
+BTN_MIDDLE = 0x112
+BUS_USB = 0x03
+
+def emit(fd, etype, code, value):
+    os.write(fd, struct.pack("llHHi", 0, 0, etype, code, value))
+
+def main():
+    try:
+        import gi
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk
+        display = Gdk.Display.get_default()
+        geom = display.get_monitor(0).get_geometry()
+        screen_w = int(geom.width)
+        screen_h = int(geom.height)
+    except Exception as exc:
+        raise RuntimeError("cannot determine display geometry: %s" % exc)
+    if screen_w <= 0 or screen_h <= 0:
+        raise RuntimeError("invalid display geometry %dx%d" % (screen_w, screen_h))
+    x = max(0, min(int(sys.argv[1]), screen_w - 1))
+    y = max(0, min(int(sys.argv[2]), screen_h - 1))
+    button = sys.argv[3] if len(sys.argv) > 3 else "left"
+    repeats = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+    btn = {"left": BTN_LEFT, "right": BTN_RIGHT, "middle": BTN_MIDDLE}.get(button, BTN_LEFT)
+
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        for code in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+            fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(fd, UI_SET_ABSBIT, ABS_X)
+        fcntl.ioctl(fd, UI_SET_ABSBIT, ABS_Y)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_ABS)
+        setup = struct.pack("HHHH80sI", BUS_USB, 0x1234, 0x5678, 1, b"ztmcp-gui-pointer", 0)
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+        ax = struct.pack("HH6i", ABS_X, 0, 0, 0, screen_w - 1, 0, 0, 0)
+        ay = struct.pack("HH6i", ABS_Y, 0, 0, 0, screen_h - 1, 0, 0, 0)
+        fcntl.ioctl(fd, UI_ABS_SETUP, ax)
+        fcntl.ioctl(fd, UI_ABS_SETUP, ay)
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        time.sleep(0.35)
+        emit(fd, EV_ABS, ABS_X, x)
+        emit(fd, EV_ABS, ABS_Y, y)
+        emit(fd, EV_SYN, SYN_REPORT, 0)
+        time.sleep(0.12)
+        for _ in range(max(1, repeats)):
+            emit(fd, EV_KEY, btn, 1)
+            emit(fd, EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.07)
+            emit(fd, EV_KEY, btn, 0)
+            emit(fd, EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.07)
+        time.sleep(0.1)
+    finally:
+        try:
+            fcntl.ioctl(fd, UI_DEV_DESTROY)
+        except Exception:
+            pass
+        os.close(fd)
+
+try:
+    main()
+except Exception as exc:
+    sys.stderr.write("uinput absolute click failed: %s\n" % exc)
+    sys.exit(1)
+"#;
+
+/// Absolute pointer click through a direct `/dev/uinput` virtual device.
+/// Works with both old ydotool (no absolute mousemove) and when ydotoold is
+/// unavailable, without requiring xdotool.
+fn uinput_absolute_click(x: i32, y: i32, button: &str) -> Result<(), String> {
+    let xs = x.to_string();
+    let ys = y.to_string();
+    let repeats = if button == "double" { 2 } else { 1 }.to_string();
+    let outcome = run_cli_strs(
+        "python3",
+        &["-c", ABS_CLICK_PY, &xs, &ys, button, &repeats],
+        INPUT_TIMEOUT,
+    )?;
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(format!(
+            "uinput absolute click failed: {}",
+            outcome.combined()
+        ))
+    }
 }
 
 fn xdotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), String> {
@@ -1456,27 +1567,66 @@ pub fn gui_click(x: i64, y: i64, button: Option<&str>) -> Result<String, String>
     ensure_display_env();
     let (x, y) = validate_coordinates(x, y)?;
     let button = normalize_button(button)?;
-    match ydotool_mousemove_and_click(x, y, button) {
-        Ok(()) => Ok(format!("Clicked {} at ({}, {}) via ydotool", button, x, y)),
-        Err(ydotool_err) => match xdotool_mousemove_and_click(x, y, button) {
-            Ok(()) => Ok(format!("Clicked {} at ({}, {}) via xdotool", button, x, y)),
-            Err(xdotool_err) => Err(format!(
-                "click failed: ydotool: {}; xdotool: {}",
-                ydotool_err, xdotool_err
-            )),
-        },
+    let mut errors: Vec<String> = Vec::new();
+    if !ydotool_is_legacy() {
+        match ydotool_mousemove_and_click(x, y, button) {
+            Ok(()) => {
+                return Ok(format!(
+                    "Clicked {} at ({}, {}) via ydotool",
+                    button, x, y
+                ))
+            }
+            Err(err) => errors.push(format!("ydotool: {}", err)),
+        }
+    } else {
+        errors.push("ydotool: legacy build has no absolute mousemove".to_string());
+    }
+    match uinput_absolute_click(x, y, button) {
+        Ok(()) => {
+            return Ok(format!(
+                "Clicked {} at ({}, {}) via uinput absolute",
+                button, x, y
+            ))
+        }
+        Err(err) => errors.push(format!("uinput: {}", err)),
+    }
+    match xdotool_mousemove_and_click(x, y, button) {
+        Ok(()) => Ok(format!(
+            "Clicked {} at ({}, {}) via xdotool",
+            button, x, y
+        )),
+        Err(err) => {
+            errors.push(format!("xdotool: {}", err));
+            Err(format!("click failed: {}", errors.join("; ")))
+        }
     }
 }
 
 fn press_enter(backend: &str) -> Result<(), String> {
     if backend == "ydotool" {
-        let outcome = run_cli_strs("ydotool", &["key", "28:1", "28:0"], INPUT_TIMEOUT)?;
-        if cli_effective_ok(&outcome) {
-            return Ok(());
-        }
-        let named = run_cli_strs("ydotool", &["key", "enter"], INPUT_TIMEOUT)?;
-        if cli_effective_ok(&named) {
-            return Ok(());
+        if ydotool_is_legacy() {
+            let named = run_cli(
+                "ydotool",
+                &[
+                    "key".to_string(),
+                    "--delay".to_string(),
+                    "250".to_string(),
+                    "enter".to_string(),
+                ],
+                INPUT_TIMEOUT,
+            )?;
+            if cli_effective_ok(&named) {
+                return Ok(());
+            }
+        } else {
+            let outcome = run_cli_strs("ydotool", &["key", "28:1", "28:0"], INPUT_TIMEOUT)?;
+            if cli_effective_ok(&outcome) {
+                return Ok(());
+            }
+            let named = run_cli_strs("ydotool", &["key", "enter"], INPUT_TIMEOUT)?;
+            if cli_effective_ok(&named) {
+                return Ok(());
+            }
         }
     }
     let outcome = run_cli_strs("xdotool", &["key", "Return"], INPUT_TIMEOUT)?;
@@ -1487,39 +1637,64 @@ fn press_enter(backend: &str) -> Result<(), String> {
     }
 }
 
-fn ydotool_type_text(text: &str) -> Result<(), String> {
-    let outcome = run_cli(
-        "ydotool",
-        &[
+fn ydotool_type_args(text: &str, legacy: bool) -> Vec<String> {
+    let mut args: Vec<String> = if legacy {
+        vec![
             "type".to_string(),
             "--delay".to_string(),
-            "12".to_string(),
+            "300".to_string(),
+            "--key-delay".to_string(),
+            "20".to_string(),
             "--".to_string(),
-            text.to_string(),
-        ],
-        INPUT_TIMEOUT,
-    )?;
+        ]
+    } else {
+        vec![
+            "type".to_string(),
+            "--key-delay".to_string(),
+            "20".to_string(),
+            "--".to_string(),
+        ]
+    };
+    args.push(text.to_string());
+    args
+}
+
+fn ydotool_type_text(text: &str) -> Result<(), String> {
+    let legacy = ydotool_is_legacy();
+    let outcome = run_cli("ydotool", &ydotool_type_args(text, legacy), INPUT_TIMEOUT)?;
     if cli_effective_ok(&outcome) {
         return Ok(());
     }
-    // Older ydotool builds do not accept `--`; retry with --key-delay.
-    let retry = run_cli(
-        "ydotool",
-        &[
-            "type".to_string(),
-            "--key-delay".to_string(),
-            "12".to_string(),
-            text.to_string(),
-        ],
-        INPUT_TIMEOUT,
-    )?;
+    // Some builds reject the `--` separator; retry without it.
+    let retry = if legacy {
+        run_cli(
+            "ydotool",
+            &[
+                "type".to_string(),
+                "--delay".to_string(),
+                "300".to_string(),
+                "--key-delay".to_string(),
+                "20".to_string(),
+                text.to_string(),
+            ],
+            INPUT_TIMEOUT,
+        )?
+    } else {
+        run_cli(
+            "ydotool",
+            &[
+                "type".to_string(),
+                "--key-delay".to_string(),
+                "20".to_string(),
+                text.to_string(),
+            ],
+            INPUT_TIMEOUT,
+        )?
+    };
     if cli_effective_ok(&retry) {
         Ok(())
     } else {
-        Err(format!(
-            "ydotool type failed: {}",
-            outcome.combined()
-        ))
+        Err(format!("ydotool type failed: {}", outcome.combined()))
     }
 }
 
@@ -1794,7 +1969,73 @@ fn ydotool_named_combo(keys: &[KeyDef]) -> String {
         .join("+")
 }
 
+/// Map canonical key names to tokens accepted by legacy ydotool's named
+/// `key` parser (which only knows modifiers, function keys, and single-char
+/// table entries; unknown words silently type their first letter).
+fn legacy_key_token(key: &KeyDef) -> Option<String> {
+    let mapped: &str = match key.name.as_str() {
+        "space" => " ",
+        "minus" => "-",
+        "equal" => "=",
+        "comma" => ",",
+        "dot" => ".",
+        "slash" => "/",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "apostrophe" => "'",
+        "grave" => "`",
+        "leftbrace" => "[",
+        "rightbrace" => "]",
+        "print" => "sysrq",
+        "menu" => return None,
+        "ctrl" | "alt" | "shift" | "super" | "enter" | "esc" | "tab" | "backspace"
+        | "delete" | "insert" | "home" | "end" | "pageup" | "pagedown" | "up" | "down"
+        | "left" | "right" | "capslock" => key.name.as_str(),
+        other => {
+            let is_fkey = other
+                .strip_prefix('f')
+                .and_then(|n| n.parse::<u32>().ok())
+                .map(|n| (1..=12).contains(&n))
+                .unwrap_or(false);
+            if other.len() == 1 || is_fkey {
+                other
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(mapped.to_string())
+}
+
+fn ydotool_legacy_combo(keys: &[KeyDef]) -> Result<String, String> {
+    let mut tokens = Vec::with_capacity(keys.len());
+    for key in keys {
+        let token = legacy_key_token(key)
+            .ok_or_else(|| format!("legacy ydotool does not support key '{}'", key.name))?;
+        tokens.push(token);
+    }
+    Ok(tokens.join("+"))
+}
+
+fn ydotool_legacy_key_args(combo: &str) -> Vec<String> {
+    vec![
+        "key".to_string(),
+        "--delay".to_string(),
+        "250".to_string(),
+        combo.to_string(),
+    ]
+}
+
 fn run_ydotool_keys(keys: &[KeyDef]) -> Result<(), String> {
+    if ydotool_is_legacy() {
+        let combo = ydotool_legacy_combo(keys)?;
+        let named = run_cli("ydotool", &ydotool_legacy_key_args(&combo), INPUT_TIMEOUT)?;
+        return if cli_effective_ok(&named) {
+            Ok(())
+        } else {
+            Err(format!("ydotool legacy key failed: {}", named.combined()))
+        };
+    }
     let numeric = run_cli("ydotool", &ydotool_key_args(keys), INPUT_TIMEOUT)?;
     if cli_effective_ok(&numeric) {
         return Ok(());
@@ -1989,8 +2230,12 @@ mod tests {
         assert_eq!(normalize_button(Some("double")).unwrap(), "double");
         assert!(normalize_button(Some("scroll")).is_err());
         assert_eq!(button_code("left").unwrap(), 1);
-        assert_eq!(button_code("right").unwrap(), 3);
-        assert_eq!(button_code("middle").unwrap(), 2);
+        assert_eq!(button_code("right").unwrap(), 2);
+        assert_eq!(button_code("middle").unwrap(), 3);
+        assert_eq!(modern_button_click_code("left").unwrap(), "0xC0");
+        assert_eq!(modern_button_click_code("right").unwrap(), "0xC1");
+        assert_eq!(modern_button_click_code("middle").unwrap(), "0xC2");
+        assert_eq!(modern_button_click_code("double").unwrap(), "0xC0");
     }
 
     #[test]
@@ -2139,5 +2384,42 @@ entry\tSearch query\t300\t50\t200\t28\teditable\n";
         let alt_tab = parse_key_combo("Alt+Tab", false).unwrap();
         assert_eq!(xdotool_key_combo(&alt_tab), "alt+Tab");
         assert_eq!(ydotool_named_combo(&alt_tab), "alt+tab");
+        let legacy_ctrl_l = ydotool_legacy_combo(&ctrl_l).unwrap();
+        assert_eq!(legacy_ctrl_l, "ctrl+l");
+        assert_eq!(
+            ydotool_legacy_key_args(&legacy_ctrl_l),
+            vec!["key", "--delay", "250", "ctrl+l"]
+        );
+    }
+
+    #[test]
+    fn legacy_ydotool_named_combo_uses_single_char_tokens() {
+        let space = parse_key_combo("Ctrl+Space", false).unwrap();
+        assert_eq!(ydotool_legacy_combo(&space).unwrap(), "ctrl+ ");
+        let minus = parse_key_combo("Shift+Minus", false).unwrap();
+        assert_eq!(ydotool_legacy_combo(&minus).unwrap(), "shift+-");
+        let dot = parse_key_combo("Ctrl+Dot", false).unwrap();
+        assert_eq!(ydotool_legacy_combo(&dot).unwrap(), "ctrl+.");
+        let esc = parse_key_combo("Escape", false).unwrap();
+        assert_eq!(ydotool_legacy_combo(&esc).unwrap(), "esc");
+        let print = parse_key_combo("Print", false).unwrap();
+        assert_eq!(ydotool_legacy_combo(&print).unwrap(), "sysrq");
+        let f12 = parse_key_combo("F12", false).unwrap();
+        assert_eq!(ydotool_legacy_combo(&f12).unwrap(), "f12");
+        let menu = parse_key_combo("Menu", false).unwrap();
+        assert!(ydotool_legacy_combo(&menu)
+            .unwrap_err()
+            .contains("legacy ydotool does not support key 'menu'"));
+    }
+
+    #[test]
+    fn type_args_preserve_legacy_pre_delay_and_modern_flags() {
+        let legacy = ydotool_type_args("hello world", true);
+        assert_eq!(
+            legacy,
+            vec!["type", "--delay", "300", "--key-delay", "20", "--", "hello world"]
+        );
+        let modern = ydotool_type_args("-x", false);
+        assert_eq!(modern, vec!["type", "--key-delay", "20", "--", "-x"]);
     }
 }
