@@ -314,6 +314,20 @@ fn run_cli_strs(program: &str, args: &[&str], timeout: Duration) -> Result<CliOu
     run_cli(program, &owned, timeout)
 }
 
+/// Some ydotool builds exit 0 even after printing a parse error to stderr and
+/// still emit a harmless `notice: ydotoold backend unavailable` line on
+/// success, so inspect the text rather than trusting the exit code alone.
+fn cli_effective_ok(outcome: &CliOutcome) -> bool {
+    if !outcome.success {
+        return false;
+    }
+    let text = format!("{}\n{}", outcome.stdout, outcome.stderr).to_ascii_lowercase();
+    !text.contains("error:")
+        && !text.contains("unrecognised option")
+        && !text.contains("no matching keycode")
+        && !text.contains("invalid option")
+}
+
 fn wrap_gui_content(body: &str) -> String {
     format!("{}\n{}\n{}", UNTRUSTED_GUI_OPEN, body, UNTRUSTED_GUI_CLOSE)
 }
@@ -1226,7 +1240,7 @@ fn take_screenshot(path: &Path) -> Result<(), String> {
     let mut errors = Vec::new();
     for (program, args) in attempts {
         match run_cli(program, &args, CLI_TIMEOUT) {
-            Ok(outcome) if outcome.success => {
+            Ok(outcome) if cli_effective_ok(&outcome) => {
                 if let Ok(meta) = fs::metadata(path) {
                     if meta.len() > 0 {
                         return Ok(());
@@ -1262,11 +1276,22 @@ fn validate_ocr_lang(lang: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub fn gui_ocr(query: Option<&str>, lang: Option<&str>) -> Result<String, String> {
     ensure_display_env();
     let lang = validate_ocr_lang(lang.unwrap_or(DEFAULT_OCR_LANG))?;
     let path = ocr_temp_path();
-    if let Err(err) = take_screenshot(&path) {
+    let guard = TempFileGuard { path: path.clone() };
+    if let Err(err) = take_screenshot(&guard.path) {
         return Err(err);
     }
     let path_str = path.to_string_lossy().into_owned();
@@ -1281,8 +1306,8 @@ pub fn gui_ocr(query: Option<&str>, lang: Option<&str>) -> Result<String, String
         ],
         Duration::from_secs(15),
     );
-    // Always remove the screenshot immediately, even if tesseract failed.
-    let _ = fs::remove_file(&path);
+    // Drop the screenshot immediately, even if tesseract failed.
+    drop(guard);
     let outcome = tesseract.map_err(|e| format!("OCR failed: {}", e))?;
     if !outcome.success {
         return Err(format!("tesseract failed: {}", outcome.combined()));
@@ -1366,7 +1391,7 @@ fn ydotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), Strin
         ],
         INPUT_TIMEOUT,
     )?;
-    let moved = if move_modern.success {
+    let moved = if cli_effective_ok(&move_modern) {
         true
     } else {
         let move_simple = run_cli(
@@ -1374,7 +1399,7 @@ fn ydotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), Strin
             &["mousemove".to_string(), xs, ys],
             INPUT_TIMEOUT,
         )?;
-        move_simple.success
+        cli_effective_ok(&move_simple)
     };
     if !moved {
         return Err("ydotool mousemove failed".to_string());
@@ -1388,7 +1413,7 @@ fn ydotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), Strin
             &["click".to_string(), code.clone()],
             INPUT_TIMEOUT,
         )?;
-        if click.success {
+        if cli_effective_ok(&click) {
             continue;
         }
         let legacy = button_code_legacy(button).to_string();
@@ -1397,7 +1422,7 @@ fn ydotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), Strin
             &["click".to_string(), legacy],
             INPUT_TIMEOUT,
         )?;
-        if !legacy_click.success {
+        if !cli_effective_ok(&legacy_click) {
             return Err(format!("{} failed", click_cmd));
         }
     }
@@ -1419,7 +1444,7 @@ fn xdotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), Strin
     }
     args.push(xdotool_button_name(button).to_string());
     let outcome = run_cli("xdotool", &args, INPUT_TIMEOUT)?;
-    if outcome.success {
+    if cli_effective_ok(&outcome) {
         Ok(())
     } else {
         Err(format!("xdotool click failed: {}", outcome.combined()))
@@ -1446,16 +1471,16 @@ pub fn gui_click(x: i64, y: i64, button: Option<&str>) -> Result<String, String>
 fn press_enter(backend: &str) -> Result<(), String> {
     if backend == "ydotool" {
         let outcome = run_cli_strs("ydotool", &["key", "28:1", "28:0"], INPUT_TIMEOUT)?;
-        if outcome.success {
+        if cli_effective_ok(&outcome) {
             return Ok(());
         }
         let named = run_cli_strs("ydotool", &["key", "enter"], INPUT_TIMEOUT)?;
-        if named.success {
+        if cli_effective_ok(&named) {
             return Ok(());
         }
     }
     let outcome = run_cli_strs("xdotool", &["key", "Return"], INPUT_TIMEOUT)?;
-    if outcome.success {
+    if cli_effective_ok(&outcome) {
         Ok(())
     } else {
         Err(format!("enter key failed: {}", outcome.combined()))
@@ -1474,7 +1499,7 @@ fn ydotool_type_text(text: &str) -> Result<(), String> {
         ],
         INPUT_TIMEOUT,
     )?;
-    if outcome.success {
+    if cli_effective_ok(&outcome) {
         return Ok(());
     }
     // Older ydotool builds do not accept `--`; retry with --key-delay.
@@ -1488,7 +1513,7 @@ fn ydotool_type_text(text: &str) -> Result<(), String> {
         ],
         INPUT_TIMEOUT,
     )?;
-    if retry.success {
+    if cli_effective_ok(&retry) {
         Ok(())
     } else {
         Err(format!(
@@ -1510,7 +1535,7 @@ fn xdotool_type_text(text: &str) -> Result<(), String> {
         ],
         INPUT_TIMEOUT,
     )?;
-    if outcome.success {
+    if cli_effective_ok(&outcome) {
         Ok(())
     } else {
         Err(format!("xdotool type failed: {}", outcome.combined()))
@@ -1771,7 +1796,7 @@ fn ydotool_named_combo(keys: &[KeyDef]) -> String {
 
 fn run_ydotool_keys(keys: &[KeyDef]) -> Result<(), String> {
     let numeric = run_cli("ydotool", &ydotool_key_args(keys), INPUT_TIMEOUT)?;
-    if numeric.success {
+    if cli_effective_ok(&numeric) {
         return Ok(());
     }
     let named = run_cli(
@@ -1779,7 +1804,7 @@ fn run_ydotool_keys(keys: &[KeyDef]) -> Result<(), String> {
         &["key".to_string(), ydotool_named_combo(keys)],
         INPUT_TIMEOUT,
     )?;
-    if named.success {
+    if cli_effective_ok(&named) {
         Ok(())
     } else {
         Err(format!("ydotool key failed: {}", numeric.combined()))
@@ -1793,7 +1818,7 @@ fn run_xdotool_keys(keys: &[KeyDef]) -> Result<(), String> {
         &["key".to_string(), combo],
         INPUT_TIMEOUT,
     )?;
-    if outcome.success {
+    if cli_effective_ok(&outcome) {
         Ok(())
     } else {
         Err(format!("xdotool key failed: {}", outcome.combined()))
