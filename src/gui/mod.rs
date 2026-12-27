@@ -373,7 +373,7 @@ if desktop is None:
     sys.exit(0)
 for ai in range(desktop.get_child_count()):
     try:
-        app = desktop.get_child(ai)
+        app = desktop.get_child_at_index(ai)
     except Exception:
         continue
     if app is None:
@@ -385,7 +385,7 @@ for ai in range(desktop.get_child_count()):
         continue
     for wi in range(count):
         try:
-            win = app.get_child(wi)
+            win = app.get_child_at_index(wi)
             if win is None:
                 continue
             role = (win.get_role_name() or '').lower()
@@ -807,7 +807,7 @@ if desktop is None:
 apps = []
 for ai in range(desktop.get_child_count()):
     try:
-        app = desktop.get_child(ai)
+        app = desktop.get_child_at_index(ai)
     except Exception:
         continue
     if app is None:
@@ -820,7 +820,7 @@ for ai in range(desktop.get_child_count()):
         count = 0
     for wi in range(count):
         try:
-            win = app.get_child(wi)
+            win = app.get_child_at_index(wi)
         except Exception:
             continue
         if win is None or not is_window(win):
@@ -894,7 +894,7 @@ def walk(node, depth):
         if visited >= max_nodes:
             break
         try:
-            child = node.get_child(i)
+            child = node.get_child_at_index(i)
         except Exception:
             continue
         walk(child, depth + 1)
