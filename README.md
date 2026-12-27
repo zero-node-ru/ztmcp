@@ -1,8 +1,12 @@
 # ztMCP (Zero-Token / Token-Efficient Model Context Protocol) — Context Firewall & Zero-Text Agent Runtime
 
+[![DOI](https://zenodo.org)](https://doi.org) [![License: MIT](https://shields.io)](LICENSE) [![Defensive Disclosure](https://shields.io)](SPEC.md#5-defensive-disclosure-zero-text-execution--inference-state-rollback-variants)
+
 > **Status: v0.3.8 (fuzzy `Did you mean` symbol suggestions, clean JSON endpoint hints, and clarified Zero-Token / Token-Efficient MCP branding on top of v0.3.7 multiline `run_cmd`, `read_file { symbol }`, `web_fetch { full: true }`, 3/3 unique queries, `ZTMCP_SPILL_BYTES`, and optional `ZTMCP_FETCH_PROXY_URL` curl_cffi sidecar) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
+
+**Zero-Text Token-Stream Execution & Non-Linear Inference State Rollback.** ztMCP eliminates internal text/JSON serialization during tool execution by intercepting raw integer token IDs (`u8`, `u16`, `u32`, `u64`, varint, or arbitrary token encodings) **before detokenization** and executing/filtering tools out-of-band across in-process RAM, `mmap`/shared memory, `IPC`, `C-ABI`, or `DMA`. It performs non-linear inference-state rollback — full, partial, segmented, and layer-wise rollback, truncation, overwrite, checkpointing, and multi-tier offload/reload across **GPU HBM/VRAM, CPU RAM, NPU/TPU/ASIC SRAM, and NVMe/SSD** — covering KV-caches (all precisions/quantizations), recurrent and state-space layers (**SSM, Mamba, RWKV, Linear Attention, Gated DeltaNet**), speculative decoding draft states and trees, and distributed shards, then prefills only clean factual token IDs.
 
 **ztMCP treats context as a managed resource, not a dump target.** It is built for two regimes:
 

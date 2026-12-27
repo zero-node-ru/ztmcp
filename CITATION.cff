@@ -1,17 +1,36 @@
 cff-version: 1.2.0
-title: "ztMCP (Zero-Token / Token-Efficient Model Context Protocol) — Context Firewall & Zero-Text Agent Runtime"
+title: "ztMCP: Zero-Text Integer Token-Stream Tool Execution (u8/u16/u32/u64/Varint) & Non-Linear Inference State Rollback Runtime"
+message: "If you use this software, protocol, or architectural disclosure in your work, please cite it using these metadata."
+type: software
 authors:
   - alias: "zero-node-ru"
-repository-code: "https://github.com/zero-node-ru/ztmcp"
-license: "MIT"
+    name: "zero-node-ru"
+repository-code: "https://github.com"
+url: "https://github.com"
+doi: "10.5281/zenodo.25655729"
+license: MIT
 version: "0.3.8"
 date-released: "2026-12-26"
+abstract: >-
+  ztMCP establishes prior art and provides a standalone runtime that eliminates internal text/JSON
+  serialization during agentic tool execution by intercepting raw integer token IDs (u8, u16, u32,
+  u64, varint, or arbitrary token encodings) before detokenization, executing and filtering tools
+  out-of-band across in-process memory, mmap/shared memory, IPC, C-ABI, or DMA, and rolling back
+  inference state to the pre-tool position. Encompasses full, partial, segmented, and layer-wise
+  state rollback, truncation, overwrite, checkpointing, and multi-tier offload/reload across KV-caches
+  (all precisions/quantizations), recurrent and state-space layers (SSM, Mamba, RWKV, Linear Attention,
+  Gated DeltaNet), speculative decoding draft states, distributed shards, and heterogeneous accelerators
+  (GPU, CPU, NPU, TPU, custom ASICs, and NVMe/SSD tiers), prefilling only clean factual token IDs.
 keywords:
-  - "mcp"
-  - "context-firewall"
-  - "llm-agents"
-  - "token-optimization"
-  - "zero-text"
-  - "kv-cache-rollback"
-  - "gated-deltanet"
-  - "rust"
+  - zero-text-execution
+  - integer-token-stream
+  - kv-cache-rollback
+  - recurrent-state-rollback
+  - gated-deltanet
+  - mamba-ssm-rollback
+  - speculative-decoding-rollback
+  - multi-tier-memory-offload
+  - defensive-disclosure
+  - context-firewall
+  - mcp
+  - rust
