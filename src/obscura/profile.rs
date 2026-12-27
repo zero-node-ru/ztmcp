@@ -79,17 +79,39 @@ impl DomainProfiles {
         {
             use std::io::Write;
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| format!("profile open {}: {}", path.display(), e))?;
-            file.write_all(json.as_bytes())
-                .map_err(|e| format!("profile write {}: {}", path.display(), e))?;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-            Ok(())
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("domain_profiles.json");
+            let tmp = path.with_file_name(format!(
+                ".{}.tmp.{}.{}",
+                file_name,
+                std::process::id(),
+                seq
+            ));
+            let write_result = (|| -> Result<(), String> {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(|e| format!("profile open {}: {}", tmp.display(), e))?;
+                file.write_all(json.as_bytes())
+                    .map_err(|e| format!("profile write {}: {}", tmp.display(), e))?;
+                file.flush()
+                    .map_err(|e| format!("profile flush {}: {}", tmp.display(), e))?;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                fs::rename(&tmp, path)
+                    .map_err(|e| format!("profile rename {}: {}", path.display(), e))?;
+                Ok(())
+            })();
+            if write_result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            write_result
         }
         #[cfg(not(unix))]
         {

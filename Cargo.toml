@@ -1,6 +1,6 @@
 [package]
 name = "ztmcp"
-version = "0.3.8"
+version = "0.3.9"
 edition = "2021"
 description = "ztMCP (Zero-Token / Token-Efficient Model Context Protocol) — Context Firewall & Zero-Text Agent Runtime: 75-97% token reduction & Zero-Text token-level bridge for LLM agents"
 license = "MIT"

@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org)](https://doi.org) [![License: MIT](https://shields.io)](LICENSE) [![Defensive Disclosure](https://shields.io)](SPEC.md#5-defensive-disclosure-zero-text-execution--inference-state-rollback-variants)
 
-> **Status: v0.3.8 (fuzzy `Did you mean` symbol suggestions, clean JSON endpoint hints, and clarified Zero-Token / Token-Efficient MCP branding on top of v0.3.7 multiline `run_cmd`, `read_file { symbol }`, `web_fetch { full: true }`, 3/3 unique queries, `ZTMCP_SPILL_BYTES`, and optional `ZTMCP_FETCH_PROXY_URL` curl_cffi sidecar) — Rust, MIT**
+> **Status: v0.3.9 (thread-safe concurrent `--mcp-server` `tools/call` dispatch with no global-lock I/O or `futex` deadlock, bounded `run_cmd` timeout via `ZTMCP_CMD_TIMEOUT_SECS`, and Zenodo DOI `10.5281/zenodo.25655729`, on top of v0.3.8 fuzzy `Did you mean` symbol suggestions and v0.3.7 multiline `run_cmd`, `read_file { symbol }`, `web_fetch { full: true }`, 3/3 unique queries, `ZTMCP_SPILL_BYTES`, and optional `ZTMCP_FETCH_PROXY_URL` curl_cffi sidecar) — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 

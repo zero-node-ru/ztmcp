@@ -159,6 +159,15 @@ pub struct NetConfig {
     pub max_body_bytes: usize,
 }
 
+fn env_duration_secs(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
 impl Default for NetConfig {
     fn default() -> Self {
         let default_max_body_bytes = 12 * 1024 * 1024;
@@ -168,8 +177,11 @@ impl Default for NetConfig {
             .filter(|value| *value > 0)
             .unwrap_or(default_max_body_bytes);
         Self {
-            timeout: DEFAULT_TIMEOUT,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            timeout: env_duration_secs("ZTMCP_HTTP_TIMEOUT_SECS", DEFAULT_TIMEOUT),
+            connect_timeout: env_duration_secs(
+                "ZTMCP_HTTP_CONNECT_TIMEOUT_SECS",
+                DEFAULT_CONNECT_TIMEOUT,
+            ),
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_body_bytes,
         }

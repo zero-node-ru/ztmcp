@@ -21,6 +21,7 @@ use ort::value::Tensor;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokenizers::Tokenizer;
@@ -216,7 +217,7 @@ enum LoadedState {
 /// Lazy `ChunkEmbedder` backed by `BAAI/bge-m3` (ONNX Runtime CPU INT8).
 pub struct BgeM3Embedder {
     config: BgeM3Config,
-    has_weights: bool,
+    has_weights: AtomicBool,
     state: OnceLock<LoadedState>,
 }
 
@@ -231,7 +232,7 @@ impl BgeM3Embedder {
         let has_weights = model_files_available(&config.model_dir);
         Self {
             config,
-            has_weights,
+            has_weights: AtomicBool::new(has_weights),
             state: OnceLock::new(),
         }
     }
@@ -260,10 +261,22 @@ impl BgeM3Embedder {
 
     /// Process-wide lazy embedder shared by all `BrowserSession`s. The ONNX
     /// session is created once on the first `embed_batch` call.
+    ///
+    /// The `SHARED` OnceLock only reads local metadata (no network, no other
+    /// OnceLock initializer). Optional model download and ONNX loading happen
+    /// inside the per-embedder `state` cell on demand, avoiding nested reverse
+    /// lock order between the shared embedder and the HTTP client.
     pub fn shared_default() -> Option<Arc<Self>> {
         static SHARED: OnceLock<Option<Arc<BgeM3Embedder>>> = OnceLock::new();
         SHARED
-            .get_or_init(|| Self::from_env_if_available().map(Arc::new))
+            .get_or_init(|| {
+                let config = BgeM3Config::from_env();
+                if model_files_available(&config.model_dir) || config.auto_download {
+                    Some(Arc::new(Self::with_config(config)))
+                } else {
+                    None
+                }
+            })
             .clone()
     }
 
@@ -272,7 +285,12 @@ impl BgeM3Embedder {
     }
 
     pub fn weights_available(&self) -> bool {
-        self.has_weights
+        self.has_weights.load(Ordering::Relaxed)
+    }
+
+    /// True when an explicit env opt-in allows downloading missing weights.
+    pub fn auto_download_enabled(&self) -> bool {
+        self.config.auto_download
     }
 
     /// True once the ONNX session (or the hashing fallback) was initialized.
@@ -287,7 +305,14 @@ impl BgeM3Embedder {
 
     fn loaded_state(&self) -> &LoadedState {
         self.state.get_or_init(|| {
-            if !self.has_weights {
+            if !self.weights_available() && self.config.auto_download {
+                if let Err(err) = download_model_files(&self.config.model_dir) {
+                    eprintln!("[ztmcp bge-m3] auto-download failed: {err}");
+                } else if model_files_available(&self.config.model_dir) {
+                    self.has_weights.store(true, Ordering::Relaxed);
+                }
+            }
+            if !self.weights_available() {
                 eprintln!(
                     "[ztmcp bge-m3] weights not found in {}; using hashing fallback",
                     self.config.model_dir.display()
@@ -420,7 +445,7 @@ fn l2_normalize(vector: &mut [f32]) {
 
 impl ChunkEmbedder for BgeM3Embedder {
     fn model_id(&self) -> &str {
-        if self.has_weights {
+        if self.weights_available() {
             BGE_M3_MODEL_ID
         } else {
             FALLBACK_MODEL_ID

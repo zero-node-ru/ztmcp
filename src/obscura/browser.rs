@@ -418,6 +418,9 @@ impl PageCache {
 
 fn page_cache() -> &'static Mutex<PageCache> {
     static CACHE: OnceLock<Mutex<PageCache>> = OnceLock::new();
+    // Guards only the in-memory LRU map; callers clone entries out and drop
+    // the guard before any network/download/ONNX work. The CookieJar lives
+    // inside each `BrowserSession` and needs no shared lock.
     CACHE.get_or_init(|| Mutex::new(PageCache::default()))
 }
 
@@ -1117,19 +1120,37 @@ fn format_full_document_reply(path: &str, toc: &str) -> String {
 
 fn cached_full_document(url: &str) -> Option<String> {
     let now = Instant::now();
-    let mut cache = full_document_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let pos = cache.iter().position(|entry| entry.url == url)?;
-    let fresh = now.duration_since(cache[pos].created_at) <= PAGE_CACHE_TTL
-        && Path::new(&cache[pos].path).is_file();
-    if !fresh {
-        cache.remove(pos);
+    // Critical section only touches the in-memory LRU; the filesystem check
+    // happens after releasing the mutex so a slow stat cannot block other
+    // web_fetch threads.
+    let (path, reply) = {
+        let mut cache = full_document_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pos = cache.iter().position(|entry| entry.url == url)?;
+        let fresh = now.duration_since(cache[pos].created_at) <= PAGE_CACHE_TTL;
+        if !fresh {
+            cache.remove(pos);
+            return None;
+        }
+        let entry = cache.remove(pos);
+        let path = entry.path.clone();
+        let reply = format_full_document_reply(&entry.path, &entry.toc);
+        cache.push(entry);
+        (path, reply)
+    };
+    if !Path::new(&path).is_file() {
+        let mut cache = full_document_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = cache
+            .iter()
+            .position(|entry| entry.url == url && entry.path == path)
+        {
+            cache.remove(pos);
+        }
         return None;
     }
-    let entry = cache.remove(pos);
-    let reply = format_full_document_reply(&entry.path, &entry.toc);
-    cache.push(entry);
     Some(reply)
 }
 

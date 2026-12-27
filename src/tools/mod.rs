@@ -1,8 +1,83 @@
 use crate::guard::guard_output;
 use crate::worker::TaskManager;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const DEFAULT_RUN_CMD_TIMEOUT_SECS: u64 = 30;
+
+fn run_cmd_timeout() -> Duration {
+    let secs = std::env::var("ZTMCP_CMD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_RUN_CMD_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Run a shell command with a bounded wall-clock timeout while draining
+/// stdout/stderr on reader threads (so a chatty child cannot block on a full
+/// pipe buffer before `try_wait` observes its exit).
+fn run_shell_command(cmd: &str) -> Result<String, String> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let timeout = run_cmd_timeout();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(_status) => {
+                let stdout = stdout_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return Ok(format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr)
+                ));
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Do not join reader threads here: a grandchild process
+                    // could still hold the inherited pipe open after the shell
+                    // is killed; the threads exit when their pipes close.
+                    return Err(format!(
+                        "run_cmd timed out after {}s (set ZTMCP_CMD_TIMEOUT_SECS to override)",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
 
 fn read_only_enabled() -> bool {
     std::env::var("ZTMCP_READ_ONLY")
@@ -78,8 +153,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         }
         "run_cmd" => {
             let cmd = extract_field(args_str, "cmd").ok_or("Missing field: cmd")?;
-            let out = Command::new("sh").arg("-c").arg(&cmd).output().map_err(|e| e.to_string())?;
-            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            run_shell_command(&cmd)?
         }
         "spawn_task" => {
             let cmd = extract_field(args_str, "cmd").ok_or("Missing field: cmd")?;

@@ -946,7 +946,7 @@ fn run_hybrid_search(
     scope: SearchScope,
 ) -> Option<FusedSearch> {
     let embedder = crate::rag::bge_m3::BgeM3Embedder::shared_default()?;
-    if !embedder.weights_available() {
+    if !embedder.weights_available() && !embedder.auto_download_enabled() {
         return None;
     }
     let candidate_ids = dense_candidate_ids(corpus.fragments.len(), bm25_ranked);

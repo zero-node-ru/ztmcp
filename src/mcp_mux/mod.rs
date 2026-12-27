@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const FILTER_THRESHOLD_BYTES: usize = 1500;
 const FILTER_MAX_BYTES: usize = 2800;
@@ -116,6 +116,7 @@ impl Drop for McpProcess {
     }
 }
 
+#[derive(Default)]
 struct ServerState {
     process: Option<McpProcess>,
     tools: Option<Vec<Tool>>,
@@ -132,12 +133,25 @@ impl ServerState {
 
 #[derive(Default)]
 struct MuxPool {
-    servers: BTreeMap<String, ServerState>,
+    // One per-server lock: a slow external MCP request must not hold the
+    // global registry lock and block tools targeting other servers.
+    servers: BTreeMap<String, Arc<Mutex<ServerState>>>,
 }
 
 fn mux_pool() -> &'static Mutex<MuxPool> {
     static POOL: OnceLock<Mutex<MuxPool>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(MuxPool::default()))
+}
+
+fn server_slot(name: &str) -> Arc<Mutex<ServerState>> {
+    let mut pool = mux_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        pool.servers
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(ServerState::default()))),
+    )
 }
 
 fn config_path() -> PathBuf {
@@ -332,30 +346,19 @@ fn parse_tools(result: &Value) -> Result<Vec<Tool>, String> {
 }
 
 fn ensure_server<'a>(
-    pool: &'a mut MuxPool,
+    state: &'a mut ServerState,
     name: &str,
     config: &ServerConfig,
 ) -> Result<&'a [Tool], String> {
-    let needs_spawn = match pool.servers.get_mut(name) {
-        Some(state) => !state.is_alive() || state.tools.is_none(),
-        None => true,
-    };
+    let needs_spawn = !state.is_alive() || state.tools.is_none();
     if needs_spawn {
-        pool.servers.remove(name);
+        state.process = None;
+        state.tools = None;
         let (process, tools) = spawn_server(name, config)?;
-        pool.servers.insert(
-            name.to_string(),
-            ServerState {
-                process: Some(process),
-                tools: Some(tools),
-            },
-        );
+        state.process = Some(process);
+        state.tools = Some(tools);
     }
-    Ok(pool
-        .servers
-        .get(name)
-        .and_then(|state| state.tools.as_deref())
-        .unwrap_or(&[]))
+    Ok(state.tools.as_deref().unwrap_or(&[]))
 }
 
 fn compress_description(description: &str) -> String {
@@ -450,11 +453,12 @@ pub fn describe_mcp_server(server: &str) -> Result<String, String> {
         .get(server)
         .cloned()
         .ok_or_else(|| unknown_server_error(server, &config))?;
-    let pool = mux_pool();
-    let mut guard = pool
+    let slot = server_slot(server);
+    let mut state = slot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let tools = ensure_server(&mut guard, server, &server_config)?.to_vec();
+    let tools = ensure_server(&mut state, server, &server_config)?.to_vec();
+    drop(state);
     let mut out = format!("MCP server {} ({} tools):\n", server, tools.len());
     for tool in &tools {
         out.push_str(&compress_tool_schema(tool));
@@ -612,32 +616,25 @@ pub fn call_mcp_tool(
         "arguments": arguments,
     });
 
-    let pool = mux_pool();
-    let mut guard = pool
+    let slot = server_slot(server);
+    let mut state = slot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ensure_server(&mut guard, server, &server_config)?;
-    let call_result = {
-        let state = guard
-            .servers
-            .get_mut(server)
-            .ok_or_else(|| format!("MCP server '{}' is not running", server))?;
-        let process = state
-            .process
-            .as_mut()
-            .ok_or_else(|| format!("MCP server '{}' is not running", server))?;
-        process.request("tools/call", params)
-    };
+    ensure_server(&mut state, server, &server_config)?;
+    let call_result = state
+        .process
+        .as_mut()
+        .ok_or_else(|| format!("MCP server '{}' is not running", server))?
+        .request("tools/call", params);
     let result = match call_result {
         Ok(result) => result,
         Err(err) => {
-            if let Some(state) = guard.servers.get_mut(server) {
-                state.process = None;
-                state.tools = None;
-            }
+            state.process = None;
+            state.tools = None;
             return Err(err);
         }
     };
+    drop(state);
 
     let raw = extract_text_content(&result);
     if let Some(query) = filter.map(str::trim).filter(|q| !q.is_empty()) {
@@ -650,11 +647,13 @@ pub fn call_mcp_tool(
 
 #[cfg(test)]
 pub(crate) fn forget_server_for_test(server: &str) {
-    let pool = mux_pool();
-    let mut guard = pool
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.servers.remove(server);
+    let removed = {
+        let mut pool = mux_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.servers.remove(server)
+    };
+    drop(removed);
 }
 
 #[cfg(test)]
@@ -810,9 +809,13 @@ for line in sys.stdin:
 
         // Kill the cached server process; the next call must respawn it lazily.
         {
-            let pool = mux_pool();
-            let mut guard = pool.lock().unwrap();
-            if let Some(state) = guard.servers.get_mut("mock") {
+            let slot = {
+                let pool = mux_pool();
+                let guard = pool.lock().unwrap();
+                guard.servers.get("mock").cloned()
+            };
+            if let Some(slot) = slot {
+                let mut state = slot.lock().unwrap();
                 if let Some(process) = state.process.as_mut() {
                     let _ = process.child.kill();
                     let _ = process.child.wait();
