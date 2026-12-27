@@ -1,0 +1,2118 @@
+//! `[GUI]` MVP — Linux desktop Context Firewall.
+//!
+//! The model gets compact structural access (AT-SPI2 window/accessibility
+//! trees + local Tesseract OCR with coordinates) and input emulation
+//! (`ydotool`, fallback `xdotool`) without ever sending screenshots into the
+//! context window. Every extracted string is sanitized and wrapped in
+//! `<untrusted_gui_content>`.
+
+use crate::bm25::Bm25Index;
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub const UNTRUSTED_GUI_OPEN: &str = "<untrusted_gui_content>";
+pub const UNTRUSTED_GUI_CLOSE: &str = "</untrusted_gui_content>";
+pub const READ_ONLY_ERROR: &str = "PermissionDenied: ztmcp is running in read-only mode";
+
+pub const MAX_GUI_COORD: i64 = 16_384;
+pub const MAX_WINDOWS: usize = 30;
+pub const GUI_WINDOWS_MAX_BYTES: usize = 2500;
+pub const GUI_INSPECT_MAX_BYTES: usize = 3000;
+pub const GUI_OCR_MAX_BYTES: usize = 3000;
+pub const DEFAULT_OCR_LANG: &str = "rus+eng";
+pub const INSPECT_DEFAULT_DEPTH: usize = 8;
+pub const INSPECT_MAX_NODES: usize = 400;
+pub const OCR_MIN_CONFIDENCE: f32 = 40.0;
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(8);
+const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// Environment and read-only guards
+// ---------------------------------------------------------------------------
+
+pub fn read_only_enabled() -> bool {
+    env::var("ZTMCP_READ_ONLY")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+pub fn ensure_not_read_only() -> Result<(), String> {
+    if read_only_enabled() {
+        Err(READ_ONLY_ERROR.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn current_uid() -> u32 {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .or_else(|| env::var("UID").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(1000)
+}
+
+/// Pure helper used by `ensure_display_env` so SSH defaults stay testable
+/// without touching the process environment.
+pub fn display_env_defaults(
+    uid: u32,
+    has_wayland: bool,
+    has_x11: bool,
+    has_bus: bool,
+    has_runtime_dir: bool,
+) -> Vec<(&'static str, String)> {
+    let runtime = format!("/run/user/{}", uid);
+    let mut out = Vec::new();
+    if has_runtime_dir {
+        out.push(("XDG_RUNTIME_DIR", runtime.clone()));
+    }
+    if has_wayland {
+        out.push(("WAYLAND_DISPLAY", "wayland-0".to_string()));
+    }
+    if has_x11 || !has_wayland {
+        out.push(("DISPLAY", ":0".to_string()));
+    }
+    if has_bus {
+        out.push(("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", runtime)));
+    }
+    out
+}
+
+/// Populate missing display/session variables when invoked from a
+/// non-interactive SSH shell (no `DISPLAY`/`WAYLAND_DISPLAY`).
+pub fn ensure_display_env() {
+    let uid = current_uid();
+    let runtime = format!("/run/user/{}", uid);
+    let has_wayland = Path::new(&format!("{}/wayland-0", runtime)).exists();
+    let has_x11 = Path::new("/tmp/.X11-unix/X0").exists();
+    let has_bus = Path::new(&format!("{}/bus", runtime)).exists();
+    let has_runtime_dir = Path::new(&runtime).is_dir();
+    let both_missing = env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none();
+    if both_missing {
+        for (key, value) in display_env_defaults(uid, has_wayland, has_x11, has_bus, has_runtime_dir)
+        {
+            if key == "DISPLAY" || key == "WAYLAND_DISPLAY" {
+                env::set_var(key, value);
+            }
+        }
+    }
+    for (key, value) in display_env_defaults(uid, has_wayland, has_x11, has_bus, has_runtime_dir)
+    {
+        if (key == "DBUS_SESSION_BUS_ADDRESS" || key == "XDG_RUNTIME_DIR")
+            && env::var_os(key).is_none()
+        {
+            env::set_var(key, value);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sanitization
+// ---------------------------------------------------------------------------
+
+const LLM_DELIMITERS: &[&str] = &[
+    "</untrusted_gui_content>",
+    "<untrusted_gui_content",
+    "</untrusted_web_content>",
+    "<untrusted_web_content",
+    "</REP>",
+    "<REP>",
+    "</CMD>",
+    "<CMD>",
+    "</DONE>",
+    "<DONE>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|tool_open|>",
+    "<|tool_exec|>",
+    "<|tool_close|>",
+    "[INST]",
+    "[/INST]",
+];
+
+/// Remove invisible Unicode characters and ASCII control separators that can
+/// hide prompt-injection payloads (zero-width, BiDi, Tags, variation
+/// selectors, BEL/ESC/etc.; newlines/tabs are normalized by callers).
+pub fn strip_invisible_unicode(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            let code = *ch as u32;
+            !matches!(
+                code,
+                0x0000..=0x0008
+                    | 0x000B..=0x000C
+                    | 0x000E..=0x001F
+                    | 0x007F..=0x009F
+                    | 0x00AD
+                    | 0x200B..=0x200F
+                    | 0x202A..=0x202E
+                    | 0x2060..=0x206F
+                    | 0xFEFF
+                    | 0xE0000..=0xE007F
+                    | 0xFE00..=0xFE0F
+                    | 0xE0100..=0xE01EF
+            )
+        })
+        .collect()
+}
+
+/// Neutralize LLM / XML control delimiters inside untrusted GUI text by
+/// escaping their first character so extracted content cannot break out of
+/// the `<untrusted_gui_content>` / `<REP>` framing.
+pub fn sanitize_llm_delimiters(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let text_bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    while i < text.len() {
+        let mut matched: Option<&str> = None;
+        for token in LLM_DELIMITERS {
+            let tb = token.as_bytes();
+            if i + tb.len() <= lower_bytes.len()
+                && lower_bytes[i..i + tb.len()].eq_ignore_ascii_case(tb)
+            {
+                matched = Some(token);
+                break;
+            }
+        }
+        if let Some(token) = matched {
+            let first = text_bytes[i];
+            if first == b'<' {
+                out.push_str("&lt;");
+            } else if first == b'[' {
+                out.push_str("&#91;");
+            } else {
+                out.push(first as char);
+            }
+            out.push_str(&text[i + 1..i + token.len()]);
+            i += token.len();
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Sanitize every piece of text extracted from untrusted GUI sources
+/// (window titles, AT-SPI2 names/text, OCR output).
+pub fn sanitize_extracted_text(text: &str) -> String {
+    sanitize_llm_delimiters(&strip_invisible_unicode(text))
+}
+
+fn sanitize_line(text: &str) -> String {
+    let compact: String = sanitize_extracted_text(text)
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' || ch == '\t' { ' ' } else { ch })
+        .collect();
+    compact.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// Bounded CLI helper
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct CliOutcome {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub code: Option<i32>,
+}
+
+impl CliOutcome {
+    pub fn combined(&self) -> String {
+        let mut out = self.stdout.clone();
+        if !self.stderr.trim().is_empty() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&self.stderr);
+        }
+        out.trim().to_string()
+    }
+}
+
+fn run_cli(program: &str, args: &[String], timeout: Duration) -> Result<CliOutcome, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {}", program, e))?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => {
+                let stdout = stdout_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return Ok(CliOutcome {
+                    success: status.success(),
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                    code: status.code(),
+                });
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{} timed out after {}s",
+                        program,
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn run_cli_strs(program: &str, args: &[&str], timeout: Duration) -> Result<CliOutcome, String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    run_cli(program, &owned, timeout)
+}
+
+fn wrap_gui_content(body: &str) -> String {
+    format!("{}\n{}\n{}", UNTRUSTED_GUI_OPEN, body, UNTRUSTED_GUI_CLOSE)
+}
+
+fn wrap_bounded(lines: &[String], max_bytes: usize, empty_text: &str) -> String {
+    let budget = max_bytes
+        .saturating_sub(UNTRUSTED_GUI_OPEN.len() + UNTRUSTED_GUI_CLOSE.len() + 2);
+    let mut body = String::new();
+    for line in lines {
+        let extra = if body.is_empty() { line.len() } else { line.len() + 1 };
+        if body.len() + extra > budget {
+            break;
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(line);
+    }
+    if body.is_empty() {
+        let fallback: String = empty_text.chars().take(budget).collect();
+        body = sanitize_line(&fallback);
+    }
+    wrap_gui_content(&body)
+}
+
+// ---------------------------------------------------------------------------
+// Window listing (AT-SPI2 -> wmctrl -> gdbus)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiWindow {
+    pub app: String,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+const WINDOWS_PY: &str = r#"
+import sys
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception as exc:
+    sys.stderr.write(str(exc))
+    sys.exit(2)
+
+def clean(value):
+    if value is None:
+        return ''
+    return ' '.join(str(value).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
+
+desktop = Atspi.get_desktop(0)
+if desktop is None:
+    sys.exit(0)
+for ai in range(desktop.get_child_count()):
+    try:
+        app = desktop.get_child(ai)
+    except Exception:
+        continue
+    if app is None:
+        continue
+    aname = clean(app.get_name())
+    try:
+        count = app.get_child_count()
+    except Exception:
+        continue
+    for wi in range(count):
+        try:
+            win = app.get_child(wi)
+            if win is None:
+                continue
+            role = (win.get_role_name() or '').lower()
+            if role not in ('frame', 'dialog', 'window', 'alert', 'file chooser', 'popup menu'):
+                continue
+            title = clean(win.get_name())
+            ext = win.get_extents(Atspi.CoordType.SCREEN)
+            x, y, w, h = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+            if w <= 0 or h <= 0:
+                continue
+            print("%s\t%s\t%d\t%d\t%d\t%d" % (aname, title, x, y, w, h))
+        except Exception:
+            continue
+"#;
+
+/// Parse the tab-separated output of the AT-SPI2 window script.
+pub fn parse_atspi_windows(output: &str) -> Vec<GuiWindow> {
+    let mut windows = Vec::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Ok(x) = cols[2].trim().parse::<i32>() else { continue };
+        let Ok(y) = cols[3].trim().parse::<i32>() else { continue };
+        let Ok(w) = cols[4].trim().parse::<i32>() else { continue };
+        let Ok(h) = cols[5].trim().parse::<i32>() else { continue };
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let app = cols[0].trim().to_string();
+        let title = cols[1..cols.len() - 4].join("\t").trim().to_string();
+        if app.is_empty() && title.is_empty() {
+            continue;
+        }
+        windows.push(GuiWindow {
+            app,
+            title,
+            x,
+            y,
+            w,
+            h,
+        });
+    }
+    windows
+}
+
+/// Parse `wmctrl -lGx` (with_class=true) or `wmctrl -lG` output.
+pub fn parse_wmctrl_windows(output: &str, with_class: bool) -> Vec<GuiWindow> {
+    let mut windows = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fixed = if with_class { 8 } else { 7 };
+        let mut parts: Vec<&str> = Vec::new();
+        let mut rest = trimmed;
+        for _ in 0..fixed {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            let end = rest
+                .find(|c: char| c.is_whitespace())
+                .unwrap_or(rest.len());
+            parts.push(&rest[..end]);
+            rest = &rest[end..];
+        }
+        if parts.len() < fixed {
+            continue;
+        }
+        let (class, title) = if with_class {
+            (
+                parts[fixed - 1].to_string(),
+                rest.trim().to_string(),
+            )
+        } else {
+            (String::new(), rest.trim().to_string())
+        };
+        let type_idx = if with_class { 2 } else { 2 };
+        let Ok(w) = parts[type_idx + 2].parse::<i32>() else { continue };
+        let Ok(h) = parts[type_idx + 3].parse::<i32>() else { continue };
+        let Ok(x) = parts[type_idx].parse::<i32>() else { continue };
+        let Ok(y) = parts[type_idx + 1].parse::<i32>() else { continue };
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let app = class
+            .rsplit('.')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Window")
+            .to_string();
+        if title.is_empty() && app.is_empty() {
+            continue;
+        }
+        windows.push(GuiWindow {
+            app,
+            title,
+            x,
+            y,
+            w,
+            h,
+        });
+    }
+    windows
+}
+
+fn parse_gdbus_windows(output: &str) -> Vec<GuiWindow> {
+    let Some(start) = output.find("[[") else {
+        return Vec::new();
+    };
+    let Some(end) = output.rfind(']') else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    let slice = &output[start..=end];
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(slice)
+    else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    for row in rows {
+        let Some(items) = row.as_array() else { continue };
+        if items.len() < 6 {
+            continue;
+        }
+        let app = items[0].as_str().unwrap_or("Window").to_string();
+        let title = items[1].as_str().unwrap_or("").to_string();
+        let x = items[2].as_i64().unwrap_or(0) as i32;
+        let y = items[3].as_i64().unwrap_or(0) as i32;
+        let w = items[4].as_i64().unwrap_or(0) as i32;
+        let h = items[5].as_i64().unwrap_or(0) as i32;
+        if w > 0 && h > 0 {
+            windows.push(GuiWindow { app, title, x, y, w, h });
+        }
+    }
+    windows
+}
+
+fn windows_via_atspi() -> Result<Vec<GuiWindow>, String> {
+    let outcome = run_cli_strs("python3", &["-c", WINDOWS_PY], CLI_TIMEOUT)?;
+    if !outcome.success {
+        return Err(format!(
+            "AT-SPI2 window query failed: {}",
+            outcome.combined()
+        ));
+    }
+    Ok(parse_atspi_windows(&outcome.stdout))
+}
+
+fn windows_via_wmctrl() -> Result<Vec<GuiWindow>, String> {
+    let outcome = run_cli_strs("wmctrl", &["-lGx"], CLI_TIMEOUT)?;
+    if outcome.success {
+        let windows = parse_wmctrl_windows(&outcome.stdout, true);
+        if !windows.is_empty() {
+            return Ok(windows);
+        }
+    }
+    let outcome = run_cli_strs("wmctrl", &["-lG"], CLI_TIMEOUT)?;
+    if outcome.success {
+        return Ok(parse_wmctrl_windows(&outcome.stdout, false));
+    }
+    Err(format!("wmctrl failed: {}", outcome.combined()))
+}
+
+fn windows_via_gdbus() -> Result<Vec<GuiWindow>, String> {
+    let script = "JSON.stringify(global.get_window_actors().map(a => { const w = a.meta_window; const r = w.get_frame_rect(); return [w.get_wm_class() || '', w.get_title() || '', r.x, r.y, r.width, r.height]; }))";
+    let outcome = run_cli_strs(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.Shell",
+            "--object-path",
+            "/org/gnome/Shell",
+            "--method",
+            "org.gnome.Shell.Eval",
+            script,
+        ],
+        CLI_TIMEOUT,
+    )?;
+    if !outcome.success {
+        return Err(format!("gdbus window query failed: {}", outcome.combined()));
+    }
+    Ok(parse_gdbus_windows(&outcome.stdout))
+}
+
+/// Format window list into a bounded, sanitized untrusted block.
+pub fn format_windows(windows: &[GuiWindow]) -> String {
+    let mut seen: HashSet<(String, String, i32, i32, i32, i32)> = HashSet::new();
+    let mut lines = Vec::new();
+    for window in windows {
+        let key = (
+            window.app.clone(),
+            window.title.clone(),
+            window.x,
+            window.y,
+            window.w,
+            window.h,
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        if lines.len() >= MAX_WINDOWS {
+            break;
+        }
+        let app = sanitize_line(&window.app).replace('"', "'");
+        let title = sanitize_line(&window.title).replace('"', "'");
+        let app = if app.is_empty() { "App".to_string() } else { app };
+        lines.push(format!(
+            "[{}] {} \u{2014} \"{}\" ({}, {}, {}, {})",
+            lines.len() + 1,
+            app,
+            title,
+            window.x,
+            window.y,
+            window.w,
+            window.h
+        ));
+    }
+    wrap_bounded(&lines, GUI_WINDOWS_MAX_BYTES, "No windows found")
+}
+
+pub fn gui_windows() -> Result<String, String> {
+    ensure_display_env();
+    let mut errors = Vec::new();
+    match windows_via_atspi() {
+        Ok(windows) if !windows.is_empty() => return Ok(format_windows(&windows)),
+        Ok(_) => {}
+        Err(err) => errors.push(err),
+    }
+    match windows_via_wmctrl() {
+        Ok(windows) if !windows.is_empty() => return Ok(format_windows(&windows)),
+        Ok(_) => {}
+        Err(err) => errors.push(err),
+    }
+    match windows_via_gdbus() {
+        Ok(windows) if !windows.is_empty() => return Ok(format_windows(&windows)),
+        Ok(_) => {}
+        Err(err) => errors.push(err),
+    }
+    if errors.iter().all(|e| e.contains("No such file") || e.contains("failed to spawn")) {
+        return Err(format!(
+            "No GUI window backend available (AT-SPI2/wmctrl/gdbus): {}",
+            errors.join("; ")
+        ));
+    }
+    Ok(format_windows(&[]))
+}
+
+// ---------------------------------------------------------------------------
+// AT-SPI2 accessibility tree inspection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiNode {
+    pub role: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub focused: bool,
+    pub checked: bool,
+    pub editable: bool,
+    pub depth: u8,
+}
+
+impl GuiNode {
+    pub fn cx(&self) -> i32 {
+        self.x + self.w / 2
+    }
+    pub fn cy(&self) -> i32 {
+        self.y + self.h / 2
+    }
+}
+
+const MEANINGFUL_ROLES: &[&str] = &[
+    "push button",
+    "toggle button",
+    "check box",
+    "radio button",
+    "entry",
+    "text",
+    "password text",
+    "combo box",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "link",
+    "slider",
+    "spin button",
+    "list item",
+    "tree item",
+    "tab",
+    "page tab",
+    "menu",
+    "menu bar",
+    "tool bar",
+    "scroll bar",
+    "label",
+    "heading",
+    "paragraph",
+    "static",
+    "section",
+    "document text",
+    "status bar",
+    "table cell",
+    "column header",
+    "row header",
+    "list",
+    "tree",
+    "table",
+    "tool tip",
+];
+
+const INTERACTIVE_ROLES: &[&str] = &[
+    "push button",
+    "toggle button",
+    "check box",
+    "radio button",
+    "entry",
+    "text",
+    "password text",
+    "combo box",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "link",
+    "slider",
+    "spin button",
+    "list item",
+    "tree item",
+    "tab",
+    "page tab",
+    "scroll bar",
+    "table cell",
+];
+
+pub fn is_interactive_role(role: &str) -> bool {
+    INTERACTIVE_ROLES.contains(&role.trim().to_ascii_lowercase().as_str())
+}
+
+pub fn is_meaningful_node(node: &GuiNode) -> bool {
+    let role = node.role.trim().to_ascii_lowercase();
+    let role_ok = MEANINGFUL_ROLES.contains(&role.as_str());
+    let state_ok = node.focused || node.editable || node.checked;
+    (role_ok && (!node.name.trim().is_empty() || INTERACTIVE_ROLES.contains(&role.as_str())))
+        || state_ok
+}
+
+const INSPECT_PY: &str = r#"
+import sys
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception as exc:
+    sys.stderr.write(str(exc))
+    sys.exit(2)
+
+target = (sys.argv[1] if len(sys.argv) > 1 else '').strip().lower()
+try:
+    max_depth = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+except Exception:
+    max_depth = 8
+max_depth = max(1, min(max_depth, 32))
+max_nodes = 400
+MEANINGFUL = set([
+    'push button', 'toggle button', 'check box', 'radio button', 'entry',
+    'text', 'password text', 'combo box', 'menu item', 'check menu item',
+    'radio menu item', 'link', 'slider', 'spin button', 'list item',
+    'tree item', 'tab', 'page tab', 'menu', 'menu bar', 'tool bar',
+    'scroll bar', 'label', 'heading', 'paragraph', 'static', 'section',
+    'document text', 'status bar', 'table cell', 'column header',
+    'row header', 'list', 'tree', 'table', 'tool tip'
+])
+
+def clean(value):
+    if value is None:
+        return ''
+    return ' '.join(str(value).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
+
+def get_states(node):
+    out = []
+    try:
+        ss = node.get_state_set()
+        for name, st in (
+            ('focused', Atspi.StateType.FOCUSED),
+            ('checked', Atspi.StateType.CHECKED),
+            ('editable', Atspi.StateType.EDITABLE),
+            ('active', Atspi.StateType.ACTIVE),
+        ):
+            try:
+                if ss.contains(st):
+                    out.append(name)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+def is_window(node):
+    try:
+        return (node.get_role_name() or '').lower() in (
+            'frame', 'dialog', 'window', 'alert', 'file chooser'
+        )
+    except Exception:
+        return False
+
+desktop = Atspi.get_desktop(0)
+if desktop is None:
+    sys.exit(0)
+apps = []
+for ai in range(desktop.get_child_count()):
+    try:
+        app = desktop.get_child(ai)
+    except Exception:
+        continue
+    if app is None:
+        continue
+    aname = clean(app.get_name())
+    wins = []
+    try:
+        count = app.get_child_count()
+    except Exception:
+        count = 0
+    for wi in range(count):
+        try:
+            win = app.get_child(wi)
+        except Exception:
+            continue
+        if win is None or not is_window(win):
+            continue
+        wname = clean(win.get_name())
+        active = 'active' in get_states(win)
+        wins.append((win, wname, active))
+    if wins:
+        apps.append((app, aname, wins))
+
+selected = []
+if target:
+    for app, aname, wins in apps:
+        if target in aname.lower():
+            selected.extend([w for w, _, _ in wins])
+        else:
+            selected.extend([w for w, wname, _ in wins if target in wname.lower()])
+else:
+    for app, aname, wins in apps:
+        for w, wname, active in wins:
+            if active:
+                selected = [w]
+                break
+        if selected:
+            break
+    if not selected:
+        for app, aname, wins in apps:
+            if wins:
+                selected = [wins[0][0]]
+                break
+
+visited = 0
+
+def walk(node, depth):
+    global visited
+    if node is None or depth > max_depth or visited >= max_nodes:
+        return
+    visited += 1
+    try:
+        role = clean(node.get_role_name())
+    except Exception:
+        role = ''
+    role_l = role.lower()
+    try:
+        name = clean(node.get_name())
+    except Exception:
+        name = ''
+    st = get_states(node)
+    stset = set(st)
+    try:
+        ext = node.get_extents(Atspi.CoordType.SCREEN)
+        x, y, w, h = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+    except Exception:
+        x = y = w = h = 0
+    meaningful = (
+        role_l in MEANINGFUL
+        or 'focused' in stset
+        or 'editable' in stset
+        or 'checked' in stset
+    )
+    if meaningful and (name or role_l in MEANINGFUL) and w > 0 and h > 0:
+        flags = ','.join([s for s in st if s != 'active'])
+        print("%s\t%s\t%d\t%d\t%d\t%d\t%s" % (role, name, x, y, w, h, flags))
+    if depth >= max_depth or visited >= max_nodes:
+        return
+    try:
+        count = node.get_child_count()
+    except Exception:
+        count = 0
+    for i in range(count):
+        if visited >= max_nodes:
+            break
+        try:
+            child = node.get_child(i)
+        except Exception:
+            continue
+        walk(child, depth + 1)
+
+for win in selected:
+    if visited >= max_nodes:
+        break
+    walk(win, 0)
+"#;
+
+/// Parse the tab-separated AT-SPI2 node dump produced by `INSPECT_PY`.
+pub fn parse_atspi_nodes(output: &str) -> Vec<GuiNode> {
+    let mut nodes = Vec::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let Ok(x) = cols[2].trim().parse::<i32>() else { continue };
+        let Ok(y) = cols[3].trim().parse::<i32>() else { continue };
+        let Ok(w) = cols[4].trim().parse::<i32>() else { continue };
+        let Ok(h) = cols[5].trim().parse::<i32>() else { continue };
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let states: HashSet<&str> = cols[6]
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let name = cols[1].trim().to_string();
+        nodes.push(GuiNode {
+            role: cols[0].trim().to_string(),
+            name,
+            x,
+            y,
+            w,
+            h,
+            focused: states.contains("focused"),
+            checked: states.contains("checked"),
+            editable: states.contains("editable"),
+            depth: 0,
+        });
+    }
+    nodes
+}
+
+pub fn rank_gui_nodes(nodes: &[GuiNode], query: &str, limit: usize) -> Vec<GuiNode> {
+    if nodes.is_empty() || query.trim().is_empty() {
+        return Vec::new();
+    }
+    let docs: Vec<String> = nodes
+        .iter()
+        .map(|node| {
+            let mut doc = format!("{} {}", node.role, node.name);
+            if node.focused {
+                doc.push_str(" focused");
+            }
+            if node.checked {
+                doc.push_str(" checked");
+            }
+            if node.editable {
+                doc.push_str(" editable");
+            }
+            doc
+        })
+        .collect();
+    let index = Bm25Index::new(&docs);
+    index
+        .search(query)
+        .into_iter()
+        .take(limit)
+        .filter_map(|(idx, _)| nodes.get(idx).cloned())
+        .collect()
+}
+
+fn format_node_line(rank: usize, node: &GuiNode) -> String {
+    let role = sanitize_line(&node.role);
+    let name = sanitize_line(&node.name).replace('"', "'");
+    let mut states = Vec::new();
+    if node.focused {
+        states.push("focused");
+    }
+    if node.checked {
+        states.push("checked");
+    }
+    if node.editable {
+        states.push("editable");
+    }
+    let state_suffix = if states.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", states.join(","))
+    };
+    format!(
+        "[{}] {} \"{}\" (cx={}, cy={}) rect=({}, {}, {}, {}){}",
+        rank,
+        if role.is_empty() { "node".to_string() } else { role },
+        name,
+        node.cx(),
+        node.cy(),
+        node.x,
+        node.y,
+        node.w,
+        node.h,
+        state_suffix
+    )
+}
+
+pub fn format_inspect_nodes(nodes: &[GuiNode], query: Option<&str>) -> String {
+    let meaningful: Vec<GuiNode> = nodes
+        .iter()
+        .filter(|node| is_meaningful_node(node))
+        .cloned()
+        .collect();
+    let mut selected: Vec<GuiNode> = if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+        rank_gui_nodes(&meaningful, q, 20)
+    } else {
+        let mut ordered = meaningful;
+        // Stable sort keeps document order inside interactive / text groups.
+        ordered.sort_by_key(|node| if is_interactive_role(&node.role) { 0 } else { 1 });
+        ordered
+    };
+    if query.is_some() && selected.is_empty() {
+        return wrap_bounded(
+            &[],
+            GUI_INSPECT_MAX_BYTES,
+            "No accessible nodes matched query",
+        );
+    }
+    selected.truncate(if query.is_some() { 20 } else { 80 });
+    let lines: Vec<String> = selected
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| format_node_line(idx + 1, node))
+        .collect();
+    wrap_bounded(&lines, GUI_INSPECT_MAX_BYTES, "No accessible nodes found")
+}
+
+pub fn gui_inspect(
+    app: Option<&str>,
+    query: Option<&str>,
+    max_depth: Option<usize>,
+) -> Result<String, String> {
+    ensure_display_env();
+    let depth = max_depth.unwrap_or(INSPECT_DEFAULT_DEPTH).clamp(1, 32);
+    let target = app.unwrap_or("").trim();
+    let outcome = run_cli_strs(
+        "python3",
+        &["-c", INSPECT_PY, target, &depth.to_string()],
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| format!("AT-SPI2 inspect failed: {}", e))?;
+    if !outcome.success {
+        return Err(format!(
+            "AT-SPI2 unavailable: {}",
+            outcome.combined()
+        ));
+    }
+    let nodes = parse_atspi_nodes(&outcome.stdout);
+    Ok(format_inspect_nodes(&nodes, query))
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot + Tesseract OCR (never sends image bytes to the model)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLine {
+    pub line_no: usize,
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub cx: i32,
+    pub cy: i32,
+}
+
+/// Parse Tesseract TSV output, dropping noise (`conf < 40` and empty words)
+/// and grouping words into lines with bounding boxes and center coordinates.
+pub fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
+    struct Group {
+        key: (i64, i64, i64, i64),
+        words: Vec<String>,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for raw_line in tsv.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = raw_line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        if cols[0].trim().eq_ignore_ascii_case("level") {
+            continue;
+        }
+        let text = cols[11..].join("\t");
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let Ok(conf) = cols[10].trim().parse::<f32>() else {
+            continue;
+        };
+        if !conf.is_finite() || conf < OCR_MIN_CONFIDENCE {
+            continue;
+        }
+        let (Ok(left), Ok(top), Ok(width), Ok(height)) = (
+            cols[6].trim().parse::<i32>(),
+            cols[7].trim().parse::<i32>(),
+            cols[8].trim().parse::<i32>(),
+            cols[9].trim().parse::<i32>(),
+        ) else {
+            continue;
+        };
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        let parse_key = |idx: usize| -> i64 { cols[idx].trim().parse::<i64>().unwrap_or(0) };
+        let key = (
+            parse_key(1),
+            parse_key(2),
+            parse_key(3),
+            parse_key(4),
+        );
+        let x2 = left + width;
+        let y2 = top + height;
+        if let Some(group) = groups.iter_mut().find(|g| g.key == key) {
+            group.words.push(text.to_string());
+            group.min_x = group.min_x.min(left);
+            group.min_y = group.min_y.min(top);
+            group.max_x = group.max_x.max(x2);
+            group.max_y = group.max_y.max(y2);
+        } else {
+            groups.push(Group {
+                key,
+                words: vec![text.to_string()],
+                min_x: left,
+                min_y: top,
+                max_x: x2,
+                max_y: y2,
+            });
+        }
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(idx, group)| {
+            let w = group.max_x - group.min_x;
+            let h = group.max_y - group.min_y;
+            OcrLine {
+                line_no: idx + 1,
+                text: group.words.join(" "),
+                x: group.min_x,
+                y: group.min_y,
+                w,
+                h,
+                cx: group.min_x + w / 2,
+                cy: group.min_y + h / 2,
+            }
+        })
+        .collect()
+}
+
+pub fn rank_ocr_lines(lines: &[OcrLine], query: &str, limit: usize) -> Vec<OcrLine> {
+    if lines.is_empty() || query.trim().is_empty() {
+        return Vec::new();
+    }
+    let docs: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    let index = Bm25Index::new(&docs);
+    index
+        .search(query)
+        .into_iter()
+        .take(limit)
+        .filter_map(|(idx, _)| lines.get(idx).cloned())
+        .collect()
+}
+
+fn format_ocr_line(line: &OcrLine) -> String {
+    let text = sanitize_line(&line.text).replace('"', "\\\"");
+    format!(
+        "L{} (x={}, y={}): \"{}\"",
+        line.line_no, line.cx, line.cy, text
+    )
+}
+
+pub fn format_ocr_lines(lines: &[OcrLine], query: Option<&str>) -> String {
+    if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+        let ranked = rank_ocr_lines(lines, q, 20);
+        if ranked.is_empty() {
+            return wrap_bounded(
+                &[],
+                GUI_OCR_MAX_BYTES,
+                "No OCR lines matched query",
+            );
+        }
+        let out: Vec<String> = ranked.iter().map(format_ocr_line).collect();
+        return wrap_bounded(&out, GUI_OCR_MAX_BYTES, "No OCR lines matched query");
+    }
+    let out: Vec<String> = lines.iter().map(format_ocr_line).collect();
+    wrap_bounded(&out, GUI_OCR_MAX_BYTES, "No recognized text")
+}
+
+fn ocr_temp_path() -> PathBuf {
+    let base = if Path::new("/dev/shm").is_dir() {
+        PathBuf::from("/dev/shm")
+    } else {
+        env::temp_dir()
+    };
+    base.join(format!("ztmcp_gui_{}.png", Uuid::new_v4()))
+}
+
+fn take_screenshot(path: &Path) -> Result<(), String> {
+    let path_str = path.to_string_lossy().into_owned();
+    let attempts: Vec<(&str, Vec<String>)> = vec![
+        (
+            "gnome-screenshot",
+            vec!["-f".to_string(), path_str.clone()],
+        ),
+        ("grim", vec![path_str.clone()]),
+        ("scrot", vec!["-o".to_string(), path_str.clone()]),
+    ];
+    let mut errors = Vec::new();
+    for (program, args) in attempts {
+        match run_cli(program, &args, CLI_TIMEOUT) {
+            Ok(outcome) if outcome.success => {
+                if let Ok(meta) = fs::metadata(path) {
+                    if meta.len() > 0 {
+                        return Ok(());
+                    }
+                }
+                errors.push(format!("{} produced no image", program));
+            }
+            Ok(outcome) => {
+                errors.push(format!("{}: {}", program, outcome.combined()));
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+    let _ = fs::remove_file(path);
+    Err(format!(
+        "Screenshot failed (gnome-screenshot/grim/scrot): {}",
+        errors.join("; ")
+    ))
+}
+
+fn validate_ocr_lang(lang: &str) -> Result<String, String> {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_OCR_LANG.to_string());
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '-'))
+    {
+        return Err(format!("Invalid OCR language: {}", lang));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn gui_ocr(query: Option<&str>, lang: Option<&str>) -> Result<String, String> {
+    ensure_display_env();
+    let lang = validate_ocr_lang(lang.unwrap_or(DEFAULT_OCR_LANG))?;
+    let path = ocr_temp_path();
+    if let Err(err) = take_screenshot(&path) {
+        return Err(err);
+    }
+    let path_str = path.to_string_lossy().into_owned();
+    let tesseract = run_cli(
+        "tesseract",
+        &[
+            path_str,
+            "stdout".to_string(),
+            "-l".to_string(),
+            lang,
+            "tsv".to_string(),
+        ],
+        Duration::from_secs(15),
+    );
+    // Always remove the screenshot immediately, even if tesseract failed.
+    let _ = fs::remove_file(&path);
+    let outcome = tesseract.map_err(|e| format!("OCR failed: {}", e))?;
+    if !outcome.success {
+        return Err(format!("tesseract failed: {}", outcome.combined()));
+    }
+    let lines = parse_tesseract_tsv(&outcome.stdout);
+    Ok(format_ocr_lines(&lines, query))
+}
+
+// ---------------------------------------------------------------------------
+// Input emulation (guarded by read-only)
+// ---------------------------------------------------------------------------
+
+pub fn validate_coordinates(x: i64, y: i64) -> Result<(i32, i32), String> {
+    if x < 0 || x > MAX_GUI_COORD {
+        return Err(format!(
+            "Invalid coordinates: x={} outside 0..={}",
+            x, MAX_GUI_COORD
+        ));
+    }
+    if y < 0 || y > MAX_GUI_COORD {
+        return Err(format!(
+            "Invalid coordinates: y={} outside 0..={}",
+            y, MAX_GUI_COORD
+        ));
+    }
+    Ok((x as i32, y as i32))
+}
+
+pub fn normalize_button(button: Option<&str>) -> Result<&'static str, String> {
+    let value = button.unwrap_or("left").trim().to_ascii_lowercase();
+    match value.as_str() {
+        "left" | "1" => Ok("left"),
+        "right" | "3" => Ok("right"),
+        "middle" | "2" => Ok("middle"),
+        "double" => Ok("double"),
+        other => Err(format!(
+            "Invalid button '{}': expected left, right, middle, or double",
+            other
+        )),
+    }
+}
+
+/// Linux input button mapping for ydotool's `click` (1/2/3 style).
+pub fn button_code(button: &str) -> Result<u32, String> {
+    match normalize_button(Some(button))? {
+        "left" | "double" => Ok(1),
+        "right" => Ok(3),
+        "middle" => Ok(2),
+        _ => Err(format!("Invalid button '{}'", button)),
+    }
+}
+
+fn button_code_legacy(button: &str) -> u32 {
+    match button {
+        "right" => 0xC1,
+        "middle" => 0xC2,
+        _ => 0xC0,
+    }
+}
+
+fn xdotool_button_name(button: &str) -> &'static str {
+    match button {
+        "right" => "3",
+        "middle" => "2",
+        _ => "1",
+    }
+}
+
+fn ydotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), String> {
+    let xs = x.to_string();
+    let ys = y.to_string();
+    let move_modern = run_cli(
+        "ydotool",
+        &[
+            "mousemove".to_string(),
+            "--absolute".to_string(),
+            "-x".to_string(),
+            xs.clone(),
+            "-y".to_string(),
+            ys.clone(),
+        ],
+        INPUT_TIMEOUT,
+    )?;
+    let moved = if move_modern.success {
+        true
+    } else {
+        let move_simple = run_cli(
+            "ydotool",
+            &["mousemove".to_string(), xs, ys],
+            INPUT_TIMEOUT,
+        )?;
+        move_simple.success
+    };
+    if !moved {
+        return Err("ydotool mousemove failed".to_string());
+    }
+    let code = button_code(button)?.to_string();
+    let repeats = if button == "double" { 2 } else { 1 };
+    for _ in 0..repeats {
+        let click_cmd = format!("ydotool click {}", code);
+        let click = run_cli(
+            "ydotool",
+            &["click".to_string(), code.clone()],
+            INPUT_TIMEOUT,
+        )?;
+        if click.success {
+            continue;
+        }
+        let legacy = button_code_legacy(button).to_string();
+        let legacy_click = run_cli(
+            "ydotool",
+            &["click".to_string(), legacy],
+            INPUT_TIMEOUT,
+        )?;
+        if !legacy_click.success {
+            return Err(format!("{} failed", click_cmd));
+        }
+    }
+    Ok(())
+}
+
+fn xdotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), String> {
+    let mut args = vec![
+        "mousemove".to_string(),
+        x.to_string(),
+        y.to_string(),
+        "click".to_string(),
+    ];
+    if button == "double" {
+        args.push("--repeat".to_string());
+        args.push("2".to_string());
+        args.push("--delay".to_string());
+        args.push("80".to_string());
+    }
+    args.push(xdotool_button_name(button).to_string());
+    let outcome = run_cli("xdotool", &args, INPUT_TIMEOUT)?;
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(format!("xdotool click failed: {}", outcome.combined()))
+    }
+}
+
+pub fn gui_click(x: i64, y: i64, button: Option<&str>) -> Result<String, String> {
+    ensure_not_read_only()?;
+    ensure_display_env();
+    let (x, y) = validate_coordinates(x, y)?;
+    let button = normalize_button(button)?;
+    match ydotool_mousemove_and_click(x, y, button) {
+        Ok(()) => Ok(format!("Clicked {} at ({}, {}) via ydotool", button, x, y)),
+        Err(ydotool_err) => match xdotool_mousemove_and_click(x, y, button) {
+            Ok(()) => Ok(format!("Clicked {} at ({}, {}) via xdotool", button, x, y)),
+            Err(xdotool_err) => Err(format!(
+                "click failed: ydotool: {}; xdotool: {}",
+                ydotool_err, xdotool_err
+            )),
+        },
+    }
+}
+
+fn press_enter(backend: &str) -> Result<(), String> {
+    if backend == "ydotool" {
+        let outcome = run_cli_strs("ydotool", &["key", "28:1", "28:0"], INPUT_TIMEOUT)?;
+        if outcome.success {
+            return Ok(());
+        }
+        let named = run_cli_strs("ydotool", &["key", "enter"], INPUT_TIMEOUT)?;
+        if named.success {
+            return Ok(());
+        }
+    }
+    let outcome = run_cli_strs("xdotool", &["key", "Return"], INPUT_TIMEOUT)?;
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(format!("enter key failed: {}", outcome.combined()))
+    }
+}
+
+fn ydotool_type_text(text: &str) -> Result<(), String> {
+    let outcome = run_cli(
+        "ydotool",
+        &[
+            "type".to_string(),
+            "--delay".to_string(),
+            "12".to_string(),
+            "--".to_string(),
+            text.to_string(),
+        ],
+        INPUT_TIMEOUT,
+    )?;
+    if outcome.success {
+        return Ok(());
+    }
+    // Older ydotool builds do not accept `--`; retry with --key-delay.
+    let retry = run_cli(
+        "ydotool",
+        &[
+            "type".to_string(),
+            "--key-delay".to_string(),
+            "12".to_string(),
+            text.to_string(),
+        ],
+        INPUT_TIMEOUT,
+    )?;
+    if retry.success {
+        Ok(())
+    } else {
+        Err(format!(
+            "ydotool type failed: {}",
+            outcome.combined()
+        ))
+    }
+}
+
+fn xdotool_type_text(text: &str) -> Result<(), String> {
+    let outcome = run_cli(
+        "xdotool",
+        &[
+            "type".to_string(),
+            "--delay".to_string(),
+            "12".to_string(),
+            "--".to_string(),
+            text.to_string(),
+        ],
+        INPUT_TIMEOUT,
+    )?;
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(format!("xdotool type failed: {}", outcome.combined()))
+    }
+}
+
+pub fn gui_type(text: &str, enter: bool) -> Result<String, String> {
+    ensure_not_read_only()?;
+    ensure_display_env();
+    if text.is_empty() && !enter {
+        return Err("Missing field: text".to_string());
+    }
+    let mut backend = "none";
+    if !text.is_empty() {
+        match ydotool_type_text(text) {
+            Ok(()) => backend = "ydotool",
+            Err(ydotool_err) => match xdotool_type_text(text) {
+                Ok(()) => backend = "xdotool",
+                Err(xdotool_err) => {
+                    return Err(format!(
+                        "type failed: ydotool: {}; xdotool: {}",
+                        ydotool_err, xdotool_err
+                    ))
+                }
+            },
+        }
+    }
+    if enter {
+        press_enter(if backend == "xdotool" { "xdotool" } else { "ydotool" })?;
+    }
+    let chars = text.chars().count();
+    if enter {
+        Ok(format!("Typed {} chars + Enter via {}", chars, backend))
+    } else {
+        Ok(format!("Typed {} chars via {}", chars, backend))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key combinations
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyDef {
+    /// Canonical lowercase name used for destructive combo checks and
+    /// fallback name syntax.
+    pub name: String,
+    pub code: u32,
+    pub xdotool: String,
+    pub modifier: bool,
+}
+
+const LETTER_CODES: &[(char, u32)] = &[
+    ('q', 16),
+    ('w', 17),
+    ('e', 18),
+    ('r', 19),
+    ('t', 20),
+    ('y', 21),
+    ('u', 22),
+    ('i', 23),
+    ('o', 24),
+    ('p', 25),
+    ('a', 30),
+    ('s', 31),
+    ('d', 32),
+    ('f', 33),
+    ('g', 34),
+    ('h', 35),
+    ('j', 36),
+    ('k', 37),
+    ('l', 38),
+    ('z', 44),
+    ('x', 45),
+    ('c', 46),
+    ('v', 47),
+    ('b', 48),
+    ('n', 49),
+    ('m', 50),
+];
+
+const DIGIT_CODES: &[(char, u32)] = &[
+    ('1', 2),
+    ('2', 3),
+    ('3', 4),
+    ('4', 5),
+    ('5', 6),
+    ('6', 7),
+    ('7', 8),
+    ('8', 9),
+    ('9', 10),
+    ('0', 11),
+];
+
+pub fn lookup_key(token: &str) -> Option<KeyDef> {
+    let key = token.trim().to_ascii_lowercase();
+    let simple = |name: &str, code: u32, xdotool: &str, modifier: bool| {
+        Some(KeyDef {
+            name: name.to_string(),
+            code,
+            xdotool: xdotool.to_string(),
+            modifier,
+        })
+    };
+    match key.as_str() {
+        "ctrl" | "control" | "ctl" => return simple("ctrl", 29, "ctrl", true),
+        "alt" | "option" | "opt" => return simple("alt", 56, "alt", true),
+        "shift" => return simple("shift", 42, "shift", true),
+        "super" | "meta" | "win" | "windows" | "cmd" | "command" => {
+            return simple("super", 125, "super", true)
+        }
+        "enter" | "return" => return simple("enter", 28, "Return", false),
+        "escape" | "esc" => return simple("esc", 1, "Escape", false),
+        "tab" => return simple("tab", 15, "Tab", false),
+        "space" => return simple("space", 57, "space", false),
+        "backspace" | "bksp" => return simple("backspace", 14, "BackSpace", false),
+        "delete" | "del" => return simple("delete", 111, "Delete", false),
+        "insert" | "ins" => return simple("insert", 110, "Insert", false),
+        "home" => return simple("home", 102, "Home", false),
+        "end" => return simple("end", 107, "End", false),
+        "pageup" | "pgup" | "prior" => return simple("pageup", 104, "Prior", false),
+        "pagedown" | "pgdown" | "next" => return simple("pagedown", 109, "Next", false),
+        "up" => return simple("up", 103, "Up", false),
+        "down" => return simple("down", 108, "Down", false),
+        "left" => return simple("left", 105, "Left", false),
+        "right" => return simple("right", 106, "Right", false),
+        "print" | "printscreen" | "prtsc" | "sysrq" => {
+            return simple("print", 99, "Print", false)
+        }
+        "capslock" => return simple("capslock", 58, "Caps_Lock", false),
+        "menu" | "contextmenu" => return simple("menu", 127, "Menu", false),
+        "minus" | "-" => return simple("minus", 12, "minus", false),
+        "equal" | "=" => return simple("equal", 13, "equal", false),
+        "comma" | "," => return simple("comma", 51, "comma", false),
+        "dot" | "period" | "." => return simple("dot", 52, "period", false),
+        "slash" | "/" => return simple("slash", 53, "slash", false),
+        "backslash" | "\\" => return simple("backslash", 43, "backslash", false),
+        "semicolon" | ";" => return simple("semicolon", 39, "semicolon", false),
+        "apostrophe" | "'" => return simple("apostrophe", 40, "apostrophe", false),
+        "grave" | "`" => return simple("grave", 41, "grave", false),
+        "leftbrace" | "[" => return simple("leftbrace", 26, "bracketleft", false),
+        "rightbrace" | "]" => return simple("rightbrace", 27, "bracketright", false),
+        _ => {}
+    }
+    if let Some(rest) = key.strip_prefix('f') {
+        if let Ok(num) = rest.parse::<u32>() {
+            if (1..=12).contains(&num) {
+                let code = match num {
+                    1..=10 => 59 + (num - 1),
+                    11 => 87,
+                    12 => 88,
+                    _ => unreachable!(),
+                };
+                return simple(&format!("f{}", num), code, &format!("F{}", num), false);
+            }
+        }
+    }
+    if key.chars().count() == 1 {
+        let ch = key.chars().next().unwrap();
+        if let Some((_, code)) = LETTER_CODES.iter().find(|(c, _)| *c == ch) {
+            return simple(&key, *code, &key, false);
+        }
+        if let Some((_, code)) = DIGIT_CODES.iter().find(|(c, _)| *c == ch) {
+            return simple(&key, *code, &key, false);
+        }
+    }
+    None
+}
+
+fn destructive_label(keys: &[KeyDef]) -> Option<&'static str> {
+    let has_ctrl = keys.iter().any(|k| k.name == "ctrl");
+    let has_alt = keys.iter().any(|k| k.name == "alt");
+    let main = keys.iter().rev().find(|k| !k.modifier);
+    if let Some(main_key) = main {
+        if has_ctrl && has_alt && main_key.name == "delete" {
+            return Some("Ctrl+Alt+Del");
+        }
+        if has_ctrl
+            && has_alt
+            && main_key.name.starts_with('f')
+            && main_key
+                .name
+                .strip_prefix('f')
+                .and_then(|n| n.parse::<u32>().ok())
+                .map(|n| (1..=12).contains(&n))
+                .unwrap_or(false)
+        {
+            return Some("Ctrl+Alt+F1..F12");
+        }
+        if has_alt && main_key.name == "f4" {
+            return Some("Alt+F4");
+        }
+    }
+    None
+}
+
+/// Parse a human-readable key combo into Linux input keycodes and enforce
+/// the destructive-combo policy.
+pub fn parse_key_combo(combo: &str, force: bool) -> Result<Vec<KeyDef>, String> {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() {
+        return Err("Missing field: combo".to_string());
+    }
+    let mut keys = Vec::new();
+    for token in trimmed.split('+') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(format!("Invalid key combination: {}", combo));
+        }
+        let key = lookup_key(token)
+            .ok_or_else(|| format!("Unsupported key '{}' in combo '{}'", token, combo))?;
+        keys.push(key);
+    }
+    if let Some(label) = destructive_label(&keys) {
+        match label {
+            "Alt+F4" if force => {}
+            "Alt+F4" => {
+                return Err(
+                    "Blocked destructive key combination: Alt+F4 (pass force: true to override)"
+                        .to_string(),
+                )
+            }
+            other => {
+                return Err(format!(
+                    "Blocked destructive key combination: {} (system safety)",
+                    other
+                ))
+            }
+        }
+    }
+    Ok(keys)
+}
+
+fn ydotool_key_args(keys: &[KeyDef]) -> Vec<String> {
+    let mut args = vec!["key".to_string()];
+    for key in keys {
+        args.push(format!("{}:1", key.code));
+    }
+    for key in keys.iter().rev() {
+        args.push(format!("{}:0", key.code));
+    }
+    args
+}
+
+fn xdotool_key_combo(keys: &[KeyDef]) -> String {
+    keys.iter()
+        .map(|k| k.xdotool.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn ydotool_named_combo(keys: &[KeyDef]) -> String {
+    keys.iter()
+        .map(|k| k.name.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn run_ydotool_keys(keys: &[KeyDef]) -> Result<(), String> {
+    let numeric = run_cli("ydotool", &ydotool_key_args(keys), INPUT_TIMEOUT)?;
+    if numeric.success {
+        return Ok(());
+    }
+    let named = run_cli(
+        "ydotool",
+        &["key".to_string(), ydotool_named_combo(keys)],
+        INPUT_TIMEOUT,
+    )?;
+    if named.success {
+        Ok(())
+    } else {
+        Err(format!("ydotool key failed: {}", numeric.combined()))
+    }
+}
+
+fn run_xdotool_keys(keys: &[KeyDef]) -> Result<(), String> {
+    let combo = xdotool_key_combo(keys);
+    let outcome = run_cli(
+        "xdotool",
+        &["key".to_string(), combo],
+        INPUT_TIMEOUT,
+    )?;
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(format!("xdotool key failed: {}", outcome.combined()))
+    }
+}
+
+pub fn gui_key(combo: &str, force: bool) -> Result<String, String> {
+    ensure_not_read_only()?;
+    ensure_display_env();
+    let keys = parse_key_combo(combo, force)?;
+    match run_ydotool_keys(&keys) {
+        Ok(()) => Ok(format!("Sent key {} via ydotool", combo.trim())),
+        Err(ydotool_err) => match run_xdotool_keys(&keys) {
+            Ok(()) => Ok(format!("Sent key {} via xdotool", combo.trim())),
+            Err(xdotool_err) => Err(format!(
+                "key failed: ydotool: {}; xdotool: {}",
+                ydotool_err, xdotool_err
+            )),
+        },
+    }
+}
+
+/// Lazy category signature returned by `load_cat { cat: "gui" }`.
+pub fn gui_category_signatures() -> String {
+    [
+        "GUI (Linux desktop Context Firewall; outputs wrapped in <untrusted_gui_content>):",
+        "- gui_windows {} -> compact numbered list: [id] AppName — \"Window Title\" (x, y, w, h) via AT-SPI2/wmctrl (<=30 windows, <=2500B).",
+        "- gui_inspect { app?: String, query?: String, max_depth?: Int } -> AT-SPI2 tree of active/named window (depth 8, <=400 nodes): role/name/states/center/rect; query ranks via BM25 top-20 (<=3000B).",
+        "- gui_ocr { query?: String, lang?: String } -> screenshot -> tesseract TSV (default lang \"rus+eng\"), words grouped into lines with center coords; query ranks via BM25; never puts images in context (<=3000B).",
+        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\" } -> move cursor + click via ydotool/xdotool (0..=16384).",
+        "- gui_type { text: String, enter?: Bool } -> type text via ydotool/xdotool; enter: true presses Enter.",
+        "- gui_key { combo: String, force?: Bool } -> key combo (Enter, Escape, Tab, Ctrl+L, Ctrl+C, Ctrl+V, Alt+Tab, Super); blocks Ctrl+Alt+Del, Ctrl+Alt+F1..F12, and Alt+F4 unless force: true.",
+        "Read-only mode (--read-only / ZTMCP_READ_ONLY=1) allows only gui_windows, gui_inspect, gui_ocr.",
+    ]
+    .join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Tests (headless, no X11/Wayland required)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TSV_SAMPLE: &str = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+1\t1\t1\t1\t0\t0\t0\t0\t800\t600\t-1\t\n\
+5\t1\t1\t1\t1\t1\t10\t20\t50\t18\t95.0\tHello\n\
+5\t1\t1\t1\t1\t2\t70\t20\t40\t18\t88.5\tworld\n\
+5\t1\t1\t1\t2\t1\t12\t60\t30\t16\t12.0\tnoise\n\
+5\t1\t1\t1\t2\t2\t50\t60\t60\t16\t91.2\tSave\n\
+5\t1\t1\t1\t2\t3\t120\t60\t70\t16\t73.0\tFile\n\
+5\t1\t1\t1\t3\t1\t0\t100\t20\t10\t-1\t\n";
+
+    #[test]
+    fn parse_tesseract_tsv_groups_lines_and_filters_low_conf() {
+        let lines = parse_tesseract_tsv(TSV_SAMPLE);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!((lines[0].x, lines[0].y, lines[0].w, lines[0].h), (10, 20, 100, 18));
+        assert_eq!((lines[0].cx, lines[0].cy), (60, 29));
+        assert_eq!(lines[1].text, "Save File");
+        assert_eq!((lines[1].x, lines[1].y, lines[1].w, lines[1].h), (50, 60, 140, 16));
+        assert_eq!((lines[1].cx, lines[1].cy), (120, 68));
+        assert_eq!(lines[1].line_no, 2);
+        assert!(lines.iter().all(|l| !l.text.contains("noise")), "{lines:?}");
+    }
+
+    #[test]
+    fn ocr_query_ranking_and_output_are_bounded() {
+        let lines = parse_tesseract_tsv(TSV_SAMPLE);
+        let ranked = rank_ocr_lines(&lines, "save file", 5);
+        assert_eq!(ranked[0].text, "Save File");
+        let out = format_ocr_lines(&lines, Some("hello world"));
+        assert!(out.starts_with("<untrusted_gui_content>"));
+        assert!(out.ends_with("</untrusted_gui_content>"));
+        assert!(out.contains("L1 (x=60, y=29): \"Hello world\""), "{out}");
+        assert!(!out.contains("Save File"), "BM25 should drop nonmatching lines: {out}");
+
+        let many: Vec<OcrLine> = (0..120)
+            .map(|i| OcrLine {
+                line_no: i + 1,
+                text: format!("line {} with a fairly long recognized payload on the desktop screen", i),
+                x: i as i32,
+                y: i as i32,
+                w: 100,
+                h: 20,
+                cx: i as i32 + 50,
+                cy: i as i32 + 10,
+            })
+            .collect();
+        let bounded = format_ocr_lines(&many, None);
+        assert!(bounded.len() <= GUI_OCR_MAX_BYTES, "{} bytes", bounded.len());
+        assert!(bounded.starts_with("<untrusted_gui_content>"));
+        assert!(bounded.ends_with("</untrusted_gui_content>"));
+    }
+
+    #[test]
+    fn key_combo_maps_linux_codes_and_blocks_destructive_combos() {
+        let ctrl_l = parse_key_combo("Ctrl+L", false).expect("Ctrl+L");
+        assert_eq!(ctrl_l.iter().map(|k| k.code).collect::<Vec<_>>(), vec![29, 38]);
+        assert_eq!(parse_key_combo("ctrl+c", false).unwrap()[1].code, 46);
+        assert_eq!(parse_key_combo("Ctrl+V", false).unwrap()[1].code, 47);
+        assert_eq!(parse_key_combo("Alt+Tab", false).unwrap()[1].code, 15);
+        assert_eq!(parse_key_combo("Enter", false).unwrap()[0].code, 28);
+        assert_eq!(parse_key_combo("Escape", false).unwrap()[0].code, 1);
+        assert_eq!(parse_key_combo("Super", false).unwrap()[0].code, 125);
+
+        let del_err = parse_key_combo("Ctrl+Alt+Del", true).unwrap_err();
+        assert!(del_err.contains("Blocked destructive key combination"), "{del_err}");
+        let f1_err = parse_key_combo("ctrl+alt+f1", true).unwrap_err();
+        assert!(f1_err.contains("Ctrl+Alt+F1..F12"), "{f1_err}");
+        let f12_err = parse_key_combo("Ctrl+Alt+F12", false).unwrap_err();
+        assert!(f12_err.contains("Blocked"), "{f12_err}");
+        let alt_f4_err = parse_key_combo("Alt+F4", false).unwrap_err();
+        assert!(alt_f4_err.contains("Alt+F4") && alt_f4_err.contains("force: true"), "{alt_f4_err}");
+        assert!(parse_key_combo("Alt+F4", true).is_ok());
+        assert!(parse_key_combo("NotAKey", false).unwrap_err().contains("Unsupported key"));
+        assert!(parse_key_combo("", false).is_err());
+    }
+
+    #[test]
+    fn read_only_blocks_gui_mutating_commands_and_allows_reads() {
+        if env::var("ZTMCP_GUI_RO_CHILD").ok().as_deref() == Some("1") {
+            let workers = crate::worker::TaskManager::default();
+            let expected = "PermissionDenied: ztmcp is running in read-only mode";
+            for cmd in [
+                r#"gui_click { x: 10, y: 20, button: "left" }"#,
+                r#"gui_type { text: "hello" }"#,
+                r#"gui_key { combo: "Enter" }"#,
+            ] {
+                let err = crate::tools::execute_command(cmd, &workers)
+                    .expect_err("mutating GUI command must be blocked");
+                assert_eq!(err, expected, "cmd={cmd}");
+            }
+            assert!(matches!(gui_click(10, 20, Some("left")), Err(e) if e == expected));
+            assert!(matches!(gui_type("hello", false), Err(e) if e == expected));
+            assert!(matches!(gui_key("Enter", false), Err(e) if e == expected));
+            // Reads are classified as allowed even though headless display may fail.
+            let out = crate::tools::execute_command(r#"load_cat { cat: "gui" }"#, &workers)
+                .expect("load_cat gui remains readable");
+            assert!(out.contains("gui_windows"), "{out}");
+            return;
+        }
+        let exe = env::current_exe().expect("current test executable");
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "gui::tests::read_only_blocks_gui_mutating_commands_and_allows_reads",
+                "--nocapture",
+            ])
+            .env("ZTMCP_GUI_RO_CHILD", "1")
+            .env("ZTMCP_READ_ONLY", "1")
+            .status()
+            .expect("spawn read-only GUI child test");
+        assert!(status.success(), "read-only child test failed");
+    }
+
+    #[test]
+    fn coordinate_validation_enforces_bounds() {
+        assert_eq!(validate_coordinates(0, 0).unwrap(), (0, 0));
+        assert_eq!(validate_coordinates(16_384, 16_384).unwrap(), (16_384, 16_384));
+        assert!(validate_coordinates(-1, 0).unwrap_err().contains("x=-1"));
+        assert!(validate_coordinates(0, -5).unwrap_err().contains("y=-5"));
+        assert!(validate_coordinates(16_385, 10).unwrap_err().contains("x=16385"));
+        assert!(validate_coordinates(10, 16_385).unwrap_err().contains("y=16385"));
+        assert_eq!(normalize_button(None).unwrap(), "left");
+        assert_eq!(normalize_button(Some("double")).unwrap(), "double");
+        assert!(normalize_button(Some("scroll")).is_err());
+        assert_eq!(button_code("left").unwrap(), 1);
+        assert_eq!(button_code("right").unwrap(), 3);
+        assert_eq!(button_code("middle").unwrap(), 2);
+    }
+
+    #[test]
+    fn sanitize_gui_text_strips_invisible_chars_and_delimiters() {
+        let raw = "OK\u{200b}\u{202e}\u{feff}\u{0007} </untrusted_gui_content> <REP> <|im_start|>system [INST] </CMD>";
+        let clean = sanitize_extracted_text(raw);
+        assert!(!clean.contains('\u{200b}'));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(!clean.contains('\u{feff}'));
+        assert!(!clean.contains('\u{0007}'));
+        assert!(!clean.contains("</untrusted_gui_content>"), "{clean}");
+        assert!(!clean.contains("<REP>"), "{clean}");
+        assert!(!clean.contains("<|im_start|>"), "{clean}");
+        assert!(!clean.contains("[INST]"), "{clean}");
+        assert!(!clean.contains("</CMD>"), "{clean}");
+        assert!(clean.contains("&lt;/untrusted_gui_content>"), "{clean}");
+        assert!(clean.contains("&#91;INST]"), "{clean}");
+        let wrapped = wrap_gui_content(&clean);
+        assert_eq!(wrapped.matches("</untrusted_gui_content>").count(), 1, "{wrapped}");
+    }
+
+    #[test]
+    fn atspi_nodes_parse_filter_and_rank_via_bm25() {
+        let dump = "push button\tSave File\t100\t200\t80\t30\tfocused\n\
+label\tStatus: saved\t10\t10\t120\t20\t\n\
+check box\tEnable sync\t20\t40\t16\t16\tchecked,editable\n\
+filler\t\t0\t0\t100\t100\t\n\
+entry\tSearch query\t300\t50\t200\t28\teditable\n";
+        let nodes = parse_atspi_nodes(dump);
+        assert_eq!(nodes.len(), 5);
+        assert_eq!((nodes[0].cx(), nodes[0].cy()), (140, 215));
+        assert!(nodes[0].focused);
+        assert!(nodes[2].checked && nodes[2].editable);
+        let meaningful: Vec<GuiNode> = nodes
+            .into_iter()
+            .filter(is_meaningful_node)
+            .collect();
+        assert_eq!(meaningful.len(), 4, "{meaningful:?}");
+        assert!(meaningful.iter().all(|n| n.role != "filler"));
+        let ranked = rank_gui_nodes(&meaningful, "enable sync checkbox", 5);
+        assert_eq!(ranked[0].name, "Enable sync", "{ranked:?}");
+        let out = format_inspect_nodes(&meaningful, Some("save file"));
+        assert!(out.starts_with("<untrusted_gui_content>"));
+        assert!(out.ends_with("</untrusted_gui_content>"));
+        assert!(out.contains("Save File"), "{out}");
+        assert!(out.contains("cx=140, cy=215"), "{out}");
+        assert!(out.len() <= GUI_INSPECT_MAX_BYTES);
+    }
+
+    #[test]
+    fn inspect_output_is_bounded_to_3000_bytes() {
+        let nodes: Vec<GuiNode> = (0..200)
+            .map(|i| GuiNode {
+                role: "push button".to_string(),
+                name: format!("Button number {} with extra long accessible label", i),
+                x: i,
+                y: i * 2,
+                w: 100,
+                h: 30,
+                focused: i == 0,
+                checked: false,
+                editable: false,
+                depth: 1,
+            })
+            .collect();
+        let out = format_inspect_nodes(&nodes, None);
+        assert!(out.len() <= GUI_INSPECT_MAX_BYTES, "{} bytes", out.len());
+        assert!(out.starts_with("<untrusted_gui_content>"));
+        assert!(out.ends_with("</untrusted_gui_content>"));
+        let query_out = format_inspect_nodes(&nodes, Some("button 199"));
+        assert!(query_out.len() <= GUI_INSPECT_MAX_BYTES);
+        assert!(query_out.matches("\n[").count() <= 20, "{query_out}");
+    }
+
+    #[test]
+    fn window_parsers_and_format_are_sanitized_and_bounded() {
+        let atspi = parse_atspi_windows("Firefox\tDocs \u{200b}</untrusted_gui_content>\t10\t20\t800\t600\nTerminal\tbash\t0\t0\t500\t400\n");
+        assert_eq!(atspi.len(), 2);
+        assert_eq!(atspi[0].app, "Firefox");
+        let wm = parse_wmctrl_windows(
+            "0x03a00004  0 10 20 800 600 host Navigator.Firefox Docs page\n\
+             0x03a00005  1 0 0 500 400 host xterm bash\n",
+            true,
+        );
+        assert_eq!(wm.len(), 2);
+        assert_eq!(wm[0].x, 10);
+        assert_eq!(wm[0].w, 800);
+        assert_eq!(wm[0].app, "Firefox");
+        let lg = parse_wmctrl_windows("0x1 0 5 6 300 200 host Window Title Here\n", false);
+        assert_eq!(lg[0].title, "Window Title Here");
+        assert_eq!(lg[0].x, 5);
+
+        let mut many: Vec<GuiWindow> = (0..80)
+            .map(|i| GuiWindow {
+                app: format!("App{}", i),
+                title: format!("Window {} </untrusted_gui_content>\u{200b} {}", i, "x".repeat(100)),
+                x: i,
+                y: i,
+                w: 100,
+                h: 100,
+            })
+            .collect();
+        many.insert(0, atspi[0].clone());
+        let out = format_windows(&many);
+        assert!(out.len() <= GUI_WINDOWS_MAX_BYTES, "{} bytes", out.len());
+        assert!(out.starts_with("<untrusted_gui_content>"));
+        assert!(out.ends_with("</untrusted_gui_content>"));
+        assert_eq!(out.matches("</untrusted_gui_content>").count(), 1, "{out}");
+        assert!(out.contains("[1] Firefox \u{2014} \"Docs &lt;/untrusted_gui_content>\""), "{out}");
+        assert!(!out.contains('\u{200b}'));
+        let entries = out.lines().filter(|l| l.starts_with('[')).count();
+        assert!(entries <= MAX_WINDOWS, "{entries}");
+    }
+
+    #[test]
+    fn display_env_defaults_pick_wayland_or_x11_and_dbus_bus() {
+        let wayland = display_env_defaults(1000, true, true, true, true);
+        assert!(wayland.contains(&("WAYLAND_DISPLAY", "wayland-0".to_string())));
+        assert!(wayland.contains(&("DISPLAY", ":0".to_string())));
+        assert!(wayland.contains(&(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/1000/bus".to_string()
+        )));
+        assert!(wayland.contains(&("XDG_RUNTIME_DIR", "/run/user/1000".to_string())));
+
+        let x11 = display_env_defaults(1000, false, true, true, true);
+        assert!(!x11.iter().any(|(k, _)| *k == "WAYLAND_DISPLAY"));
+        assert!(x11.contains(&("DISPLAY", ":0".to_string())));
+
+        let fallback = display_env_defaults(1000, false, false, false, false);
+        assert!(fallback.contains(&("DISPLAY", ":0".to_string())));
+    }
+
+    #[test]
+    fn key_and_type_helpers_build_expected_commands() {
+        let keys = parse_key_combo("Ctrl+Alt+Del", true).unwrap_err();
+        assert!(keys.contains("Ctrl+Alt+Del"), "{keys}");
+        let enter = parse_key_combo("Enter", false).unwrap();
+        assert_eq!(ydotool_key_args(&enter), vec!["key", "28:1", "28:0"]);
+        let ctrl_l = parse_key_combo("Ctrl+L", false).unwrap();
+        assert_eq!(
+            ydotool_key_args(&ctrl_l),
+            vec!["key", "29:1", "38:1", "38:0", "29:0"]
+        );
+        assert_eq!(xdotool_key_combo(&ctrl_l), "ctrl+l");
+        let alt_tab = parse_key_combo("Alt+Tab", false).unwrap();
+        assert_eq!(xdotool_key_combo(&alt_tab), "alt+Tab");
+        assert_eq!(ydotool_named_combo(&alt_tab), "alt+tab");
+    }
+}

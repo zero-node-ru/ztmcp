@@ -9,7 +9,7 @@ repository-code: "https://github.com"
 url: "https://github.com"
 doi: "10.5281/zenodo.25655729"
 license: MIT
-version: "0.3.9"
+version: "0.4.0"
 date-released: "2026-12-27"
 abstract: >-
   ztMCP establishes prior art and provides a standalone runtime that eliminates internal text/JSON

@@ -100,7 +100,14 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
     if read_only_enabled()
         && matches!(
             name,
-            "edit_file" | "run_cmd" | "spawn_task" | "pg_dump" | "mcp_call"
+            "edit_file"
+                | "run_cmd"
+                | "spawn_task"
+                | "pg_dump"
+                | "mcp_call"
+                | "gui_click"
+                | "gui_type"
+                | "gui_key"
         )
     {
         return Err("PermissionDenied: ztmcp is running in read-only mode".to_string());
@@ -177,8 +184,9 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
                     list
                 )
             }
+            "gui" => crate::gui::gui_category_signatures(),
             cat if cat.starts_with("mcp:") => crate::mcp_mux::describe_mcp_server(&cat[4..])?,
-            other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs, mcp", other),
+            other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs, mcp, gui", other),
         },
         "code_outline" => {
             let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
@@ -211,6 +219,42 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         "load_skill" => {
             let skill = extract_field(args_str, "name").unwrap_or_default();
             format!("Skill '{}' loaded: 1) inspect 2) minimal diff 3) verify.", skill)
+        }
+        "gui_windows" => crate::gui::gui_windows()?,
+        "gui_inspect" => {
+            let app = extract_string_field(args_str, "app").filter(|s| !s.trim().is_empty());
+            let query = extract_string_field(args_str, "query").filter(|s| !s.trim().is_empty());
+            let max_depth = extract_usize(args_str, "max_depth");
+            crate::gui::gui_inspect(app.as_deref(), query.as_deref(), max_depth)?
+        }
+        "gui_ocr" => {
+            let query = extract_string_field(args_str, "query").filter(|s| !s.trim().is_empty());
+            let lang = extract_string_field(args_str, "lang");
+            crate::gui::gui_ocr(query.as_deref(), lang.as_deref())?
+        }
+        "gui_click" => {
+            let x_raw = extract_field(args_str, "x").ok_or("Missing field: x")?;
+            let y_raw = extract_field(args_str, "y").ok_or("Missing field: y")?;
+            let x = x_raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid field: x ({})", x_raw))?;
+            let y = y_raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid field: y ({})", y_raw))?;
+            let button = extract_string_field(args_str, "button");
+            crate::gui::gui_click(x, y, button.as_deref())?
+        }
+        "gui_type" => {
+            let text = extract_field(args_str, "text").ok_or("Missing field: text")?;
+            let enter = extract_bool_field(args_str, "enter");
+            crate::gui::gui_type(&text, enter)?
+        }
+        "gui_key" => {
+            let combo = extract_field(args_str, "combo").ok_or("Missing field: combo")?;
+            let force = extract_bool_field(args_str, "force");
+            crate::gui::gui_key(&combo, force)?
         }
         "pg_dump" => {
             let url = extract_field(args_str, "url").ok_or("Missing field: url")?;

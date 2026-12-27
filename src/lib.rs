@@ -5,6 +5,7 @@
 
 pub mod bm25;
 pub mod guard;
+pub mod gui;
 #[cfg(feature = "web-rag")]
 pub mod obscura;
 pub mod protocol;
