@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -39,6 +40,10 @@ pub const WAYLAND_COORDS_NOTE: &str =
 pub const FOCUS_ACTIVE_VERIFY_DELAY_MS: u64 = 80;
 pub const FOCUS_OVERVIEW_SUPER_DELAY_MS: u64 = 250;
 pub const FOCUS_OVERVIEW_ENTER_DELAY_MS: u64 = 150;
+pub const OCR_SCREENSHOT_TTL_MS: u64 = 1500;
+pub const WAYLAND_ANCHOR_MIN_LEN: usize = 5;
+pub const WAYLAND_ANCHOR_MAX_ANCHORS: usize = 3;
+pub const WAYLAND_ANCHOR_TOLERANCE_PX: i32 = 24;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,6 +52,7 @@ static OCR_INPUT_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn mark_input_action() {
     OCR_INPUT_PENDING.store(true, Ordering::SeqCst);
+    invalidate_ocr_cache();
 }
 
 fn wait_after_input_before_ocr() {
@@ -1955,6 +1961,24 @@ pub fn format_inspect_nodes_with_context(
     window_meta: Option<&GuiWindow>,
     wayland_client_coords: bool,
 ) -> String {
+    format_inspect_nodes_calibrated(
+        nodes,
+        query,
+        max_bytes,
+        window_meta,
+        wayland_client_coords,
+        None,
+    )
+}
+
+pub fn format_inspect_nodes_calibrated(
+    nodes: &[GuiNode],
+    query: Option<&str>,
+    max_bytes: usize,
+    window_meta: Option<&GuiWindow>,
+    wayland_client_coords: bool,
+    wayland_offset: Option<(i32, i32)>,
+) -> String {
     let max_bytes = max_bytes.min(GUI_INSPECT_MAX_BYTES_LIMIT);
     let meaningful: Vec<GuiNode> = nodes
         .iter()
@@ -1979,7 +2003,17 @@ pub fn format_inspect_nodes_with_context(
     selected.truncate(if query.is_some() { 20 } else { 80 });
     let mut lines: Vec<String> = Vec::new();
     if wayland_client_coords {
-        lines.push(WAYLAND_COORDS_NOTE.to_string());
+        let (note, marker) = match wayland_offset {
+            Some((dx, dy)) => (
+                format!(
+                    "Wayland client coords calibrated to screen via OCR anchors: {}",
+                    wayland_calibrated_marker(dx, dy)
+                ),
+                wayland_calibrated_marker(dx, dy),
+            ),
+            None => (WAYLAND_COORDS_NOTE.to_string(), WAYLAND_COORDS_MARKER.to_string()),
+        };
+        lines.push(note);
         if let Some(window) = window_meta {
             let app = sanitize_line(&window.app).replace('"', "'");
             let title = sanitize_line(&window.title).replace('"', "'");
@@ -1991,7 +2025,7 @@ pub fn format_inspect_nodes_with_context(
                 window.y,
                 window.w,
                 window.h,
-                WAYLAND_COORDS_MARKER
+                marker
             ));
         }
     }
@@ -2006,6 +2040,247 @@ pub fn format_inspect_nodes_with_context(
 
 pub fn format_inspect_nodes(nodes: &[GuiNode], query: Option<&str>) -> String {
     format_inspect_nodes_with_context(nodes, query, GUI_INSPECT_MAX_BYTES, None, false)
+}
+
+// ---------------------------------------------------------------------------
+// Wayland window-offset calibration via OCR text anchors
+// ---------------------------------------------------------------------------
+
+/// Normalize OCR / AT-SPI2 text for anchor matching and multi-pass dedup:
+/// lowercase, `ё` -> `е`, punctuation/whitespace collapsed to single spaces.
+pub fn norm_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            let mapped = if lower == 'ё' { 'е' } else { lower };
+            if mapped.is_alphanumeric() {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(mapped);
+            } else {
+                pending_space = true;
+            }
+        }
+    }
+    out
+}
+
+pub fn wayland_calibrated_marker(dx: i32, dy: i32) -> String {
+    format!("[wayland-calibrated {:+},{:+}]", dx, dy)
+}
+
+/// A good OCR anchor: plain alphabetic words (no punctuation/digits), 5+ chars.
+pub fn is_simple_wayland_anchor(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < WAYLAND_ANCHOR_MIN_LEN {
+        return false;
+    }
+    let mut words = 0usize;
+    let mut in_word = false;
+    for ch in trimmed.chars() {
+        if ch.is_alphabetic() {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        } else if ch.is_whitespace() {
+            in_word = false;
+        } else {
+            return false;
+        }
+    }
+    (1..=6).contains(&words)
+}
+
+/// Pick up to 3 readable text anchors from the inspected window/client nodes.
+pub fn select_wayland_anchors(nodes: &[GuiNode]) -> Vec<GuiNode> {
+    let mut candidates: Vec<(i32, usize, GuiNode)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if !has_valid_screen_geometry(node) {
+            continue;
+        }
+        let role = normalize_role(&node.role);
+        if role == "password text" || role == "password" {
+            continue;
+        }
+        if node.cx() <= 0 || node.cy() <= 0 {
+            continue;
+        }
+        if !is_simple_wayland_anchor(&node.name) {
+            continue;
+        }
+        let normalized = norm_text(&node.name);
+        if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let chars = normalized.chars().count() as i32;
+        let words = normalized.split_whitespace().count() as i32;
+        let role_bonus = match role.as_str() {
+            "label" | "heading" | "paragraph" | "static" | "text" | "document text" => 30,
+            "push button" | "toggle button" | "link" | "menu item" | "tab" | "check box"
+            | "radio button" => 10,
+            _ => 0,
+        };
+        let score = role_bonus
+            + chars.min(40) * 2
+            + if words >= 2 { 12 } else { 0 };
+        candidates.push((score, idx, node.clone()));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    candidates
+        .into_iter()
+        .take(WAYLAND_ANCHOR_MAX_ANCHORS)
+        .map(|(_, _, node)| node)
+        .collect()
+}
+
+fn median_i32(values: &[i32]) -> i32 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        ((values[mid - 1] as i64 + values[mid] as i64) / 2) as i32
+    }
+}
+
+/// Compute `offset = anchor_ocr_xy - anchor_atspi_xy` from anchor pairs.
+/// Out-of-screen deltas are dropped and disagreeing anchors are rejected by
+/// majority cluster; screen coordinates are later `atspi_xy + offset`.
+pub fn compute_wayland_anchor_offset(
+    pairs: &[((i32, i32), (i32, i32))],
+    screen_w: i32,
+    screen_h: i32,
+) -> Option<(i32, i32)> {
+    if screen_w <= 0 || screen_h <= 0 {
+        return None;
+    }
+    let mut deltas: Vec<(i32, i32)> = Vec::new();
+    for &((atspi_x, atspi_y), (ocr_x, ocr_y)) in pairs {
+        let dx = ocr_x as i64 - atspi_x as i64;
+        let dy = ocr_y as i64 - atspi_y as i64;
+        if dx < -(screen_w as i64)
+            || dx > screen_w as i64
+            || dy < -(screen_h as i64)
+            || dy > screen_h as i64
+        {
+            continue;
+        }
+        let (Ok(dx), Ok(dy)) = (i32::try_from(dx), i32::try_from(dy)) else {
+            continue;
+        };
+        deltas.push((dx, dy));
+    }
+    if deltas.is_empty() {
+        return None;
+    }
+    if deltas.len() == 1 {
+        return Some(deltas[0]);
+    }
+    let tolerance = WAYLAND_ANCHOR_TOLERANCE_PX;
+    let mut best_idx = 0usize;
+    let mut best_count = 0usize;
+    for (idx, &(dx, dy)) in deltas.iter().enumerate() {
+        let count = deltas
+            .iter()
+            .filter(|&&(ox, oy)| (ox - dx).abs() <= tolerance && (oy - dy).abs() <= tolerance)
+            .count();
+        if count > best_count {
+            best_count = count;
+            best_idx = idx;
+        }
+    }
+    if best_count < 2 {
+        return None;
+    }
+    let (pivot_x, pivot_y) = deltas[best_idx];
+    let mut xs: Vec<i32> = deltas
+        .iter()
+        .filter(|&&(ox, oy)| {
+            (ox - pivot_x).abs() <= tolerance && (oy - pivot_y).abs() <= tolerance
+        })
+        .map(|d| d.0)
+        .collect();
+    let mut ys: Vec<i32> = deltas
+        .iter()
+        .filter(|&&(ox, oy)| {
+            (ox - pivot_x).abs() <= tolerance && (oy - pivot_y).abs() <= tolerance
+        })
+        .map(|d| d.1)
+        .collect();
+    xs.sort_unstable();
+    ys.sort_unstable();
+    Some((median_i32(&xs), median_i32(&ys)))
+}
+
+fn ocr_anchor_center(anchor_norm: &str, lines: &[OcrLine]) -> Option<(i32, i32)> {
+    if anchor_norm.is_empty() {
+        return None;
+    }
+    for line in lines {
+        if norm_text(&line.text) == anchor_norm {
+            return Some((line.cx, line.cy));
+        }
+    }
+    let needle = format!(" {} ", anchor_norm);
+    for line in lines {
+        let normalized = norm_text(&line.text);
+        if normalized.len() > anchor_norm.len()
+            && format!(" {} ", normalized).contains(&needle)
+        {
+            return Some((line.cx, line.cy));
+        }
+    }
+    None
+}
+
+fn apply_wayland_offset(nodes: &mut [GuiNode], offset: (i32, i32)) {
+    for node in nodes.iter_mut() {
+        node.x = node.x.saturating_add(offset.0);
+        node.y = node.y.saturating_add(offset.1);
+    }
+}
+
+/// In a Wayland session with client-local `(0,0)` AT-SPI2 coords, OCR the
+/// current screen (or reuse the <=1.5s cached screenshot/OCR pass), match
+/// window text anchors, and return the screen offset for all window nodes.
+pub fn resolve_wayland_window_offset(nodes: &[GuiNode]) -> Option<(i32, i32)> {
+    resolve_wayland_window_offset_with_screen(nodes, None)
+}
+
+fn resolve_wayland_window_offset_with_screen(
+    nodes: &[GuiNode],
+    screen: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    if !wayland_display_active() {
+        return None;
+    }
+    let anchors = select_wayland_anchors(nodes);
+    if anchors.is_empty() {
+        return None;
+    }
+    let (screen_w, screen_h) = screen
+        .or_else(detect_screen_dimensions)
+        .unwrap_or((MAX_GUI_COORD as i32, MAX_GUI_COORD as i32));
+    if screen_w <= 0 || screen_h <= 0 {
+        return None;
+    }
+    wait_after_input_before_ocr();
+    let lines = ocr_lines_internal(DEFAULT_OCR_LANG).ok()?;
+    let mut pairs: Vec<((i32, i32), (i32, i32))> = Vec::new();
+    for anchor in &anchors {
+        let normalized = norm_text(&anchor.name);
+        if let Some(ocr_xy) = ocr_anchor_center(&normalized, &lines) {
+            pairs.push(((anchor.cx(), anchor.cy()), ocr_xy));
+        }
+    }
+    compute_wayland_anchor_offset(&pairs, screen_w, screen_h)
 }
 
 pub fn gui_inspect_with_max_bytes(
@@ -2029,7 +2304,7 @@ pub fn gui_inspect_with_max_bytes(
             outcome.combined()
         ));
     }
-    let nodes = parse_atspi_nodes(&outcome.stdout);
+    let mut nodes = parse_atspi_nodes(&outcome.stdout);
     let window_meta = parse_inspect_window_meta(&outcome.stdout);
     let wayland_active = wayland_display_active();
     let screen = if wayland_active {
@@ -2044,13 +2319,26 @@ pub fn gui_inspect_with_max_bytes(
             .cloned()
     });
     let wayland_client = flagged_window.is_some();
+    let mut display_window = flagged_window;
+    let mut calibrated_offset = None;
+    if wayland_client {
+        if let Some(offset) = resolve_wayland_window_offset_with_screen(&nodes, screen) {
+            apply_wayland_offset(&mut nodes, offset);
+            if let Some(window) = display_window.as_mut() {
+                window.x = window.x.saturating_add(offset.0);
+                window.y = window.y.saturating_add(offset.1);
+            }
+            calibrated_offset = Some(offset);
+        }
+    }
     let limit = clamp_inspect_max_bytes(max_bytes);
-    Ok(format_inspect_nodes_with_context(
+    Ok(format_inspect_nodes_calibrated(
         &nodes,
         query,
         limit,
-        flagged_window.as_ref(),
+        display_window.as_ref(),
         wayland_client,
+        calibrated_offset,
     ))
 }
 
@@ -2167,6 +2455,23 @@ pub fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
             }
         })
         .collect()
+}
+
+/// Merge primary + contrast-enhanced OCR passes, keeping unique normalized
+/// text lines (first occurrence wins; line numbers are re-packed).
+pub fn merge_ocr_lines(pass_a: &[OcrLine], pass_b: &[OcrLine]) -> Vec<OcrLine> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<OcrLine> = Vec::new();
+    for line in pass_a.iter().chain(pass_b.iter()) {
+        let key = norm_text(&line.text);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let mut merged = line.clone();
+        merged.line_no = out.len() + 1;
+        out.push(merged);
+    }
+    out
 }
 
 pub fn rank_ocr_lines(lines: &[OcrLine], query: &str, limit: usize) -> Vec<OcrLine> {
@@ -2291,34 +2596,328 @@ impl Drop for TempFileGuard {
     }
 }
 
-pub fn gui_ocr(query: Option<&str>, lang: Option<&str>) -> Result<String, String> {
-    ensure_display_env();
-    let lang = validate_ocr_lang(lang.unwrap_or(DEFAULT_OCR_LANG))?;
-    wait_after_input_before_ocr();
-    let path = ocr_temp_path();
-    let guard = TempFileGuard { path: path.clone() };
-    if let Err(err) = take_screenshot(&guard.path) {
-        return Err(err);
+/// Build a contrast-enhanced grayscale variant of a screenshot: choose the
+/// RGB channel with highest standard deviation (best white-on-red/blue
+/// contrast), autocontrast, and 2x upscale for small UI text. Uses Pillow,
+/// then OpenCV, then a pure-Python PNG decoder fallback.
+const OCR_PREPROCESS_PY: &str = r##"
+import struct
+import sys
+import zlib
+
+src = sys.argv[1] if len(sys.argv) > 1 else ''
+dst = sys.argv[2] if len(sys.argv) > 2 else ''
+
+
+def run_pil():
+    from PIL import Image, ImageOps, ImageStat
+    img = Image.open(src).convert('RGB')
+    channels = img.split()
+    best = max(channels, key=lambda ch: ImageStat.Stat(ch).stddev[0])
+    out = ImageOps.autocontrast(best, cutoff=1)
+    out = out.resize((out.width * 2, out.height * 2), Image.Resampling.LANCZOS)
+    out.save(dst, format='PNG')
+    return True
+
+
+def run_cv2():
+    import cv2
+    img = cv2.imread(src, cv2.IMREAD_COLOR)
+    if img is None:
+        return False
+    b, g, r = cv2.split(img)
+    best = max((r, g, b), key=lambda ch: float(ch.std()))
+    out = cv2.normalize(best, None, 0, 255, cv2.NORM_MINMAX)
+    out = cv2.resize(out, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+    return bool(cv2.imwrite(dst, out))
+
+
+def decode_png(path):
+    data = open(path, 'rb').read()
+    if data[:8] != b'\x89PNG\r\n\x1a\n':
+        raise ValueError('not a PNG file')
+    pos = 8
+    idat = []
+    w = h = bit_depth = color_type = interlace = 0
+    while pos < len(data):
+        length = struct.unpack('>I', data[pos:pos + 4])[0]
+        tag = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if tag == b'IHDR':
+            w, h, bit_depth, color_type, _comp, _flt, interlace = struct.unpack('>IIBBBBB', chunk)
+        elif tag == b'IDAT':
+            idat.append(chunk)
+        elif tag == b'IEND':
+            break
+    if bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 4, 6):
+        raise ValueError('unsupported PNG format')
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+    raw = zlib.decompress(b''.join(idat))
+    stride = w * channels
+    rows = []
+    prev = bytearray(stride)
+    p = 0
+    for _y in range(h):
+        ft = raw[p]
+        p += 1
+        row = bytearray(raw[p:p + stride])
+        p += stride
+        if ft == 1:
+            for i in range(channels, stride):
+                row[i] = (row[i] + row[i - channels]) & 255
+        elif ft == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 255
+        elif ft == 3:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 255
+        elif ft == 4:
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pa = abs(b - c)
+                pb = abs(a - c)
+                pc = abs(a + b - 2 * c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 255
+        elif ft != 0:
+            raise ValueError('unsupported PNG filter')
+        rows.append(row)
+        prev = row
+    if color_type in (0, 4):
+        vals = [[row[x * channels] for x in range(w)] for row in rows]
+    else:
+        planes = []
+        for ch in range(3):
+            planes.append([[row[x * channels + ch] for x in range(w)] for row in rows])
+        def variance(plan):
+            total = 0
+            total2 = 0
+            count = 0
+            for row in plan:
+                for v in row:
+                    total += v
+                    total2 += v * v
+                    count += 1
+            mean = total / max(1, count)
+            return total2 / max(1, count) - mean * mean
+        vals = max(planes, key=variance)
+    return w, h, vals
+
+
+def write_gray_png(path, w, h, vals, scale=2):
+    lo = 255
+    hi = 0
+    for row in vals:
+        for v in row:
+            if v < lo:
+                lo = v
+            if v > hi:
+                hi = v
+    span = max(1, hi - lo)
+    out_rows = []
+    for row in vals:
+        line = bytearray()
+        for v in row:
+            gray = int((v - lo) * 255 / span)
+            line.append(gray)
+            line.append(gray)
+        packed = b'\x00' + bytes(line)
+        for _ in range(scale):
+            out_rows.append(packed)
+    def chunk(tag, payload):
+        return struct.pack('>I', len(payload)) + tag + payload + struct.pack('>I', zlib.crc32(tag + payload) & 0xffffffff)
+    header = struct.pack('>IIBBBBB', w * scale, h * scale, 8, 0, 0, 0, 0)
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+           + chunk(b'IDAT', zlib.compress(b''.join(out_rows), 6))
+           + chunk(b'IEND', b''))
+    open(path, 'wb').write(png)
+
+
+try:
+    run_pil()
+    sys.exit(0)
+except Exception:
+    pass
+try:
+    if run_cv2():
+        sys.exit(0)
+except Exception:
+    pass
+try:
+    w, h, vals = decode_png(src)
+    write_gray_png(dst, w, h, vals)
+except Exception as exc:
+    sys.stderr.write('ocr preprocess failed: %s\n' % exc)
+    sys.exit(1)
+"##;
+
+#[derive(Default)]
+struct OcrCache {
+    captured_at: Option<Instant>,
+    png: Vec<u8>,
+    lines_lang: String,
+    lines: Option<Vec<OcrLine>>,
+}
+
+fn ocr_cache() -> &'static Mutex<OcrCache> {
+    static CACHE: OnceLock<Mutex<OcrCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(OcrCache::default()))
+}
+
+fn ocr_cache_fresh(cache: &OcrCache) -> bool {
+    cache
+        .captured_at
+        .map(|at| {
+            at.elapsed() <= Duration::from_millis(OCR_SCREENSHOT_TTL_MS) && !cache.png.is_empty()
+        })
+        .unwrap_or(false)
+}
+
+fn invalidate_ocr_cache() {
+    if let Ok(mut cache) = ocr_cache().lock() {
+        cache.captured_at = None;
+        cache.png.clear();
+        cache.lines = None;
+        cache.lines_lang.clear();
     }
+}
+
+fn file_nonempty(path: &Path) -> bool {
+    fs::metadata(path).map(|meta| meta.len() > 0).unwrap_or(false)
+}
+
+/// Generate the contrast-enhanced OCR image; returns the guard owning the
+/// temporary PNG (removed on drop).
+fn generate_ocr_variant(input: &Path) -> Option<TempFileGuard> {
+    let output = ocr_temp_path();
+    let guard = TempFileGuard {
+        path: output.clone(),
+    };
+    let src = input.to_string_lossy().into_owned();
+    let dst = output.to_string_lossy().into_owned();
+    let python_ok = run_cli_strs(
+        "python3",
+        &["-c", OCR_PREPROCESS_PY, &src, &dst],
+        Duration::from_secs(10),
+    )
+    .map(|outcome| outcome.success && file_nonempty(&output))
+    .unwrap_or(false);
+    if python_ok {
+        return Some(guard);
+    }
+    let _ = fs::remove_file(&output);
+    for program in ["magick", "convert"] {
+        let args = vec![
+            src.clone(),
+            "-colorspace".to_string(),
+            "Gray".to_string(),
+            "-auto-level".to_string(),
+            "-resize".to_string(),
+            "200%".to_string(),
+            dst.clone(),
+        ];
+        if let Ok(outcome) = run_cli(program, &args, Duration::from_secs(10)) {
+            if outcome.success && file_nonempty(&output) {
+                return Some(guard);
+            }
+        }
+        let _ = fs::remove_file(&output);
+    }
+    None
+}
+
+fn tesseract_lines(path: &Path, lang: &str) -> Result<Vec<OcrLine>, String> {
     let path_str = path.to_string_lossy().into_owned();
-    let tesseract = run_cli(
+    let outcome = run_cli(
         "tesseract",
         &[
             path_str,
             "stdout".to_string(),
             "-l".to_string(),
-            lang,
+            lang.to_string(),
             "tsv".to_string(),
         ],
         Duration::from_secs(15),
-    );
-    // Drop the screenshot immediately, even if tesseract failed.
-    drop(guard);
-    let outcome = tesseract.map_err(|e| format!("OCR failed: {}", e))?;
+    )
+    .map_err(|err| format!("OCR failed: {}", err))?;
     if !outcome.success {
         return Err(format!("tesseract failed: {}", outcome.combined()));
     }
-    let lines = parse_tesseract_tsv(&outcome.stdout);
+    Ok(parse_tesseract_tsv(&outcome.stdout))
+}
+
+fn ocr_lines_from_image(path: &Path, lang: &str) -> Result<Vec<OcrLine>, String> {
+    let first = tesseract_lines(path, lang)?;
+    let Some(variant) = generate_ocr_variant(path) else {
+        return Ok(first);
+    };
+    let merged = match tesseract_lines(&variant.path, lang) {
+        Ok(second) => merge_ocr_lines(&first, &second),
+        Err(_) => first,
+    };
+    drop(variant);
+    Ok(merged)
+}
+
+fn capture_screenshot_bytes() -> Result<Vec<u8>, String> {
+    if let Ok(cache) = ocr_cache().lock() {
+        if ocr_cache_fresh(&cache) {
+            return Ok(cache.png.clone());
+        }
+    }
+    let path = ocr_temp_path();
+    let guard = TempFileGuard { path: path.clone() };
+    take_screenshot(&guard.path)?;
+    let bytes = fs::read(&guard.path)
+        .map_err(|err| format!("Screenshot read failed: {}", err))?;
+    drop(guard);
+    if bytes.is_empty() {
+        return Err("Screenshot produced no image data".to_string());
+    }
+    if let Ok(mut cache) = ocr_cache().lock() {
+        cache.captured_at = Some(Instant::now());
+        cache.png = bytes.clone();
+        cache.lines = None;
+        cache.lines_lang.clear();
+    }
+    Ok(bytes)
+}
+
+/// Run OCR (original + contrast-enhanced pass) reusing a screenshot/result
+/// captured within `OCR_SCREENSHOT_TTL_MS` (<=1.5s) to avoid double captures.
+fn ocr_lines_internal(lang: &str) -> Result<Vec<OcrLine>, String> {
+    if let Ok(cache) = ocr_cache().lock() {
+        if ocr_cache_fresh(&cache) && cache.lines_lang == lang {
+            if let Some(lines) = cache.lines.as_ref() {
+                return Ok(lines.clone());
+            }
+        }
+    }
+    let bytes = capture_screenshot_bytes()?;
+    let path = ocr_temp_path();
+    let guard = TempFileGuard { path: path.clone() };
+    fs::write(&guard.path, &bytes)
+        .map_err(|err| format!("OCR temp image write failed: {}", err))?;
+    let lines = ocr_lines_from_image(&guard.path, lang)?;
+    drop(guard);
+    if let Ok(mut cache) = ocr_cache().lock() {
+        if ocr_cache_fresh(&cache) {
+            cache.lines_lang = lang.to_string();
+            cache.lines = Some(lines.clone());
+        }
+    }
+    Ok(lines)
+}
+
+pub fn gui_ocr(query: Option<&str>, lang: Option<&str>) -> Result<String, String> {
+    ensure_display_env();
+    let lang = validate_ocr_lang(lang.unwrap_or(DEFAULT_OCR_LANG))?;
+    wait_after_input_before_ocr();
+    let lines = ocr_lines_internal(&lang)?;
     Ok(format_ocr_lines(&lines, query))
 }
 
@@ -2579,8 +3178,26 @@ pub fn gui_click(x: i64, y: i64, button: Option<&str>) -> Result<String, String>
     gui_click_with_app(x, y, button, None)
 }
 
-/// Click at screen coordinates. When `app` is supplied, focus its window
-/// first via `gui_focus` so keyboard/pointer events do not go to the shell.
+/// If `gui_click { app }` targets an already-active window, skip `gui_focus`;
+/// otherwise (inactive or unverifiable) focus it first.
+fn ensure_click_target_active<FV, FF>(
+    app: &str,
+    verify: FV,
+    focus: FF,
+) -> Result<Option<String>, String>
+where
+    FV: FnOnce(&str) -> Result<Option<String>, String>,
+    FF: FnOnce(&str) -> Result<String, String>,
+{
+    match verify(app) {
+        Ok(Some(confirm)) => Ok(Some(format!("Window already active: {}", confirm))),
+        Ok(None) | Err(_) => focus(app).map(Some),
+    }
+}
+
+/// Click at screen coordinates. When `app` is supplied, verify its window is
+/// active first and call `gui_focus` only when inactive (or unverifiable), so
+/// pointer events do not go to an overlapping window or the shell.
 pub fn gui_click_with_app(
     x: i64,
     y: i64,
@@ -2592,7 +3209,7 @@ pub fn gui_click_with_app(
     let (x, y) = validate_coordinates(x, y)?;
     let button = normalize_button(button)?;
     let focus_note = match app.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(target) => Some(gui_focus(target)?),
+        Some(target) => ensure_click_target_active(target, focus_verify_active, gui_focus)?,
         None => None,
     };
     let mut errors: Vec<String> = Vec::new();
@@ -3595,9 +4212,9 @@ pub fn gui_category_signatures() -> String {
         "GUI (Linux desktop Context Firewall; outputs wrapped in <untrusted_gui_content>):",
         "- gui_windows {} -> compact numbered list: [id] AppName — \"Window Title\" (x, y, w, h) via AT-SPI2/wmctrl (<=30 windows, <=2500B); Wayland surface (0,0) windows are marked [wayland-client-coords].",
         "- gui_focus { app: String } -> activate window matching app name/title substring (case-insensitive) via AT-SPI2 (window + first focusable child, STATE_ACTIVE check in 80ms), GNOME Shell Eval, wmctrl -a, xdotool windowactivate, or native GNOME overview fallback on Wayland (Super -> type app -> Enter, AT-SPI2 active check).",
-        "- gui_inspect { app?: String, query?: String, max_depth?: Int, max_bytes?: Int } -> AT-SPI2 tree of active/named window (depth 8, <=800 nodes, modal dialog/alert/file-chooser first, child label text lifted into buttons): role/name/states/center/rect, hidden/invalid-geometry nodes skipped; query ranks via BM25 top-20; output default <=3000B, max_bytes up to 8000.",
-        "- gui_ocr { query?: String, lang?: String } -> screenshot -> tesseract TSV (default lang \"rus+eng\", conf >= 25), words grouped into lines with center coords; query ranks via BM25 (empty or \"list all\"/\"*\" returns all lines); waits 150ms after input; never puts images in context (<=3000B).",
-        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\", app?: String } -> optionally focus app via gui_focus, then move cursor + click via ydotool/uinput absolute/xdotool (0..=16384).",
+        "- gui_inspect { app?: String, query?: String, max_depth?: Int, max_bytes?: Int } -> AT-SPI2 tree of active/named window (depth 8, <=800 nodes, modal dialog/alert/file-chooser first, child label text lifted into buttons): role/name/states/center/rect, hidden/invalid-geometry nodes skipped; Wayland (0,0) client coords auto-calibrated to screen via OCR text anchors [wayland-calibrated +dx,+dy]; query ranks via BM25 top-20; output default <=3000B, max_bytes up to 8000.",
+        "- gui_ocr { query?: String, lang?: String } -> screenshot -> tesseract TSV original + high-contrast channel/autocontrast 2x pass merged by unique line (default lang \"rus+eng\", conf >= 25), words grouped into lines with center coords; query ranks via BM25 (empty or \"list all\"/\"*\" returns all lines); waits 150ms after input; never puts images in context (<=3000B).",
+        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\", app?: String } -> optionally verify app window active (gui_focus only when inactive), then move cursor + click via ydotool/uinput absolute/xdotool (0..=16384).",
         "- gui_type { text: String, enter?: Bool } -> type text via /dev/uinput (ASCII; non-ASCII via non-blocking wl-copy/xclip/xsel + Ctrl+V), fallback ydotool/xdotool; enter: true presses Enter.",
         "- gui_key { combo: String, force?: Bool } -> key combo via /dev/uinput (fallback ydotool/xdotool): Enter, Escape, Tab, Ctrl+L, Ctrl+C, Ctrl+V, Alt+Tab, Super; blocks Ctrl+Alt+Del, Ctrl+Alt+F1..F12, and Alt+F4 unless force: true.",
         "Read-only mode (--read-only / ZTMCP_READ_ONLY=1) allows only gui_windows, gui_inspect, gui_ocr.",
@@ -4346,5 +4963,226 @@ push button\tVisible\t100\t200\t80\t30\t\n";
                 .as_deref(),
             Some("gedit\tDocument")
         );
+    }
+
+    #[test]
+    fn wayland_anchor_offset_calibrates_screen_xy_and_rejects_outliers() {
+        let anchor_atspi = (170, 215);
+        let anchor_ocr = (815, 215);
+        let offset = compute_wayland_anchor_offset(
+            &[(anchor_atspi, anchor_ocr)],
+            1290,
+            1037,
+        )
+        .expect("single anchor offset");
+        assert_eq!(offset, (645, 0));
+        assert_eq!(
+            (anchor_atspi.0 + offset.0, anchor_atspi.1 + offset.1),
+            anchor_ocr
+        );
+
+        let pairs = vec![
+            ((100, 100), (745, 100)),  // +645, 0
+            ((200, 50), (846, 51)),    // +646, +1
+            ((300, 80), (350, -220)),  // outlier +50, -300
+        ];
+        let consensus =
+            compute_wayland_anchor_offset(&pairs, 1290, 1037).expect("majority cluster");
+        assert_eq!(consensus, (645, 0), "outlier should be dropped: {consensus:?}");
+
+        // Out-of-screen delta is rejected.
+        assert_eq!(
+            compute_wayland_anchor_offset(&[((100, 100), (5000, 100))], 1290, 1037),
+            None
+        );
+        // Two mutually disagreeing anchors without consensus are rejected.
+        assert_eq!(
+            compute_wayland_anchor_offset(
+                &[((100, 100), (745, 100)), ((100, 100), (1500, 100))],
+                5000,
+                1037
+            ),
+            None
+        );
+
+        let nodes = vec![
+            GuiNode {
+                role: "label".to_string(),
+                name: "OK".to_string(),
+                x: 10,
+                y: 10,
+                w: 40,
+                h: 20,
+                focused: false,
+                checked: false,
+                editable: false,
+                depth: 1,
+            },
+            GuiNode {
+                role: "label".to_string(),
+                name: "Version 1.2".to_string(),
+                x: 10,
+                y: 40,
+                w: 100,
+                h: 20,
+                focused: false,
+                checked: false,
+                editable: false,
+                depth: 1,
+            },
+            GuiNode {
+                role: "password text".to_string(),
+                name: "Secret phrase".to_string(),
+                x: 10,
+                y: 70,
+                w: 120,
+                h: 20,
+                focused: false,
+                checked: false,
+                editable: true,
+                depth: 1,
+            },
+            GuiNode {
+                role: "label".to_string(),
+                name: "Save Document".to_string(),
+                x: 100,
+                y: 100,
+                w: 100,
+                h: 20,
+                focused: false,
+                checked: false,
+                editable: false,
+                depth: 1,
+            },
+            GuiNode {
+                role: "push button".to_string(),
+                name: "Close without saving".to_string(),
+                x: 160,
+                y: 40,
+                w: 220,
+                h: 32,
+                focused: false,
+                checked: false,
+                editable: false,
+                depth: 1,
+            },
+        ];
+        let anchors = select_wayland_anchors(&nodes);
+        assert_eq!(anchors.len(), 2, "{anchors:?}");
+        assert!(anchors.iter().all(|n| n.cx() > 0 && n.cy() > 0));
+
+        let shifted: Vec<GuiNode> = nodes
+            .iter()
+            .map(|node| GuiNode {
+                x: node.x + 645,
+                y: node.y,
+                ..node.clone()
+            })
+            .collect();
+        let out = format_inspect_nodes_calibrated(
+            &shifted,
+            None,
+            3000,
+            Some(&GuiWindow {
+                app: "gedit".to_string(),
+                title: "Document".to_string(),
+                x: 645,
+                y: 0,
+                w: 645,
+                h: 1037,
+            }),
+            true,
+            Some((645, 0)),
+        );
+        assert!(out.contains("[wayland-calibrated +645,+0]"), "{out}");
+        assert!(out.contains("cx=915, cy=56"), "{out}");
+        assert!(!out.contains("window [gedit] \"Document\" (0, 0"), "{out}");
+    }
+
+    #[test]
+    fn gui_click_app_focuses_only_when_window_inactive() {
+        let mut verify_calls = 0usize;
+        let mut focus_calls = 0usize;
+        let note = ensure_click_target_active(
+            "gedit",
+            |app| {
+                assert_eq!(app, "gedit");
+                verify_calls += 1;
+                Ok(Some("gedit\tDocument".to_string()))
+            },
+            |_| {
+                focus_calls += 1;
+                Ok("Focused via AT-SPI2".to_string())
+            },
+        )
+        .expect("active window");
+        assert_eq!(verify_calls, 1);
+        assert_eq!(focus_calls, 0);
+        assert!(note.unwrap().contains("already active"));
+
+        verify_calls = 0;
+        focus_calls = 0;
+        let note = ensure_click_target_active(
+            "gedit",
+            |_| {
+                verify_calls += 1;
+                Ok(None)
+            },
+            |app| {
+                assert_eq!(app, "gedit");
+                focus_calls += 1;
+                Ok("Focused via AT-SPI2".to_string())
+            },
+        )
+        .expect("inactive window focused");
+        assert_eq!(verify_calls, 1);
+        assert_eq!(focus_calls, 1);
+        assert!(note.unwrap().contains("Focused via AT-SPI2"));
+
+        let mut fallback_focus = false;
+        let note = ensure_click_target_active(
+            "gedit",
+            |_| Err("AT-SPI2 unavailable".to_string()),
+            |_| {
+                fallback_focus = true;
+                Ok("Focused via wmctrl".to_string())
+            },
+        )
+        .expect("unverifiable window focused");
+        assert!(fallback_focus);
+        assert!(note.unwrap().contains("Focused via wmctrl"));
+    }
+
+    #[test]
+    fn multipass_ocr_merges_and_deduplicates_normalized_lines() {
+        let tsv_a = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t10\t20\t50\t18\t95.0\tHello\n\
+5\t1\t1\t1\t1\t2\t70\t20\t40\t18\t88.0\tworld\n\
+5\t1\t1\t1\t2\t1\t10\t60\t120\t18\t91.0\tClose\n\
+5\t1\t1\t1\t2\t2\t140\t60\t70\t18\t89.0\twithout\n\
+5\t1\t1\t1\t2\t3\t220\t60\t50\t18\t87.0\tsaving\n";
+        let tsv_b = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t12\t22\t55\t18\t95.0\tHELLO,\n\
+5\t1\t1\t1\t1\t2\t72\t22\t45\t18\t88.0\tworld!\n\
+5\t1\t1\t1\t2\t1\t14\t62\t125\t18\t90.0\tDiscard\n\
+5\t1\t1\t1\t2\t2\t145\t62\t80\t18\t86.0\tchanges\n";
+        let pass_a = parse_tesseract_tsv(tsv_a);
+        let pass_b = parse_tesseract_tsv(tsv_b);
+        let merged = merge_ocr_lines(&pass_a, &pass_b);
+        let texts: Vec<&str> = merged.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(merged.len(), 3, "{texts:?}");
+        assert_eq!(texts[0], "Hello world");
+        assert_eq!(texts[1], "Close without saving");
+        assert_eq!(texts[2], "Discard changes");
+        assert_eq!(
+            merged.iter().map(|line| line.line_no).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(norm_text("Ёлка, тест!"), "елка тест");
+        assert_eq!(OCR_SCREENSHOT_TTL_MS, 1500);
+        assert!(OCR_PREPROCESS_PY.contains("ImageOps.autocontrast"));
+        assert!(OCR_PREPROCESS_PY.contains("ImageStat.Stat"));
+        assert!(OCR_PREPROCESS_PY.contains("out.width * 2"));
+        assert!(OCR_PREPROCESS_PY.contains("def decode_png"));
     }
 }
