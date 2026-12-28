@@ -2,15 +2,15 @@
 //!
 //! The model gets compact structural access (AT-SPI2 window/accessibility
 //! trees + local Tesseract OCR with coordinates) and input emulation
-//! (`ydotool`, fallback `xdotool`) without ever sending screenshots into the
-//! context window. Every extracted string is sanitized and wrapped in
-//! `<untrusted_gui_content>`.
+//! (direct `/dev/uinput` keyboard/pointer, fallback `ydotool` / `xdotool`)
+//! without ever sending screenshots into the context window. Every extracted
+//! string is sanitized and wrapped in `<untrusted_gui_content>`.
 
 use crate::bm25::Bm25Index;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -756,6 +756,13 @@ pub fn is_meaningful_node(node: &GuiNode) -> bool {
         || state_ok
 }
 
+/// GTK/AT-SPI2 hidden nodes often report `i32::MIN` (-2147483648) or other
+/// off-screen coordinates. Drop those unless the node explicitly has focus.
+pub fn has_valid_screen_geometry(node: &GuiNode) -> bool {
+    node.focused
+        || (node.x >= -10_000 && node.y >= -10_000 && node.w > 0 && node.h > 0)
+}
+
 const INSPECT_PY: &str = r#"
 import sys
 try:
@@ -895,7 +902,8 @@ def walk(node, depth):
         or 'editable' in stset
         or 'checked' in stset
     )
-    if meaningful and (name or role_l in MEANINGFUL) and w > 0 and h > 0:
+    valid_geom = (x >= -10000 and y >= -10000 and w > 0 and h > 0) or ('focused' in stset)
+    if meaningful and (name or role_l in MEANINGFUL) and valid_geom:
         flags = ','.join([s for s in st if s != 'active'])
         print("%s\t%s\t%d\t%d\t%d\t%d\t%s" % (role, name, x, y, w, h, flags))
     if depth >= max_depth or visited >= max_nodes:
@@ -931,16 +939,13 @@ pub fn parse_atspi_nodes(output: &str) -> Vec<GuiNode> {
         let Ok(y) = cols[3].trim().parse::<i32>() else { continue };
         let Ok(w) = cols[4].trim().parse::<i32>() else { continue };
         let Ok(h) = cols[5].trim().parse::<i32>() else { continue };
-        if w <= 0 || h <= 0 {
-            continue;
-        }
         let states: HashSet<&str> = cols[6]
             .split(',')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect();
         let name = cols[1].trim().to_string();
-        nodes.push(GuiNode {
+        let node = GuiNode {
             role: cols[0].trim().to_string(),
             name,
             x,
@@ -951,7 +956,11 @@ pub fn parse_atspi_nodes(output: &str) -> Vec<GuiNode> {
             checked: states.contains("checked"),
             editable: states.contains("editable"),
             depth: 0,
-        });
+        };
+        if !has_valid_screen_geometry(&node) {
+            continue;
+        }
+        nodes.push(node);
     }
     nodes
 }
@@ -1021,7 +1030,7 @@ fn format_node_line(rank: usize, node: &GuiNode) -> String {
 pub fn format_inspect_nodes(nodes: &[GuiNode], query: Option<&str>) -> String {
     let meaningful: Vec<GuiNode> = nodes
         .iter()
-        .filter(|node| is_meaningful_node(node))
+        .filter(|node| has_valid_screen_geometry(node) && is_meaningful_node(node))
         .cloned()
         .collect();
     let mut selected: Vec<GuiNode> = if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
@@ -1602,6 +1611,336 @@ pub fn gui_click(x: i64, y: i64, button: Option<&str>) -> Result<String, String>
     }
 }
 
+const UINPUT_KEY_PY: &str = r#"
+import fcntl
+import os
+import struct
+import sys
+import time
+
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_SETUP = 0x405c5503
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+EV_SYN = 0
+EV_KEY = 1
+SYN_REPORT = 0
+BUS_USB = 0x03
+KEY_LEFTSHIFT = 42
+KEY_ENTER = 28
+
+def emit(fd, etype, code, value):
+    os.write(fd, struct.pack("llHHi", 0, 0, etype, code, value))
+
+def sync(fd):
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+
+def tap(fd, code, hold=0.0):
+    emit(fd, EV_KEY, code, 1)
+    sync(fd)
+    if hold:
+        time.sleep(hold)
+    emit(fd, EV_KEY, code, 0)
+    sync(fd)
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "combo"
+    payload = sys.argv[2] if len(sys.argv) > 2 else ""
+    want_enter = len(sys.argv) > 3 and sys.argv[3] == "1"
+    fd = None
+    try:
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        except PermissionError as exc:
+            sys.stderr.write("PermissionDenied: cannot open /dev/uinput: %s\n" % exc)
+            return 77
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        for code in range(1, 249):
+            fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        setup = struct.pack("HHHH80sI", BUS_USB, 0x1234, 0x5678, 1, b"ztmcp-gui-keyboard", 0)
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        time.sleep(0.06)
+        if mode == "combo":
+            codes = [int(p) for p in payload.split(",") if p.strip()]
+            for code in codes:
+                emit(fd, EV_KEY, code, 1)
+                sync(fd)
+                time.sleep(0.01)
+            time.sleep(0.01)
+            for code in reversed(codes):
+                emit(fd, EV_KEY, code, 0)
+                sync(fd)
+                time.sleep(0.01)
+        elif mode == "type":
+            tokens = [p for p in payload.split(",") if p.strip()]
+            for idx, token in enumerate(tokens):
+                shift = token.startswith("s")
+                code = int(token[1:] if shift else token)
+                if shift:
+                    emit(fd, EV_KEY, KEY_LEFTSHIFT, 1)
+                    sync(fd)
+                    time.sleep(0.008)
+                emit(fd, EV_KEY, code, 1)
+                sync(fd)
+                time.sleep(0.008)
+                emit(fd, EV_KEY, code, 0)
+                sync(fd)
+                if shift:
+                    emit(fd, EV_KEY, KEY_LEFTSHIFT, 0)
+                    sync(fd)
+                if idx + 1 < len(tokens) or want_enter:
+                    time.sleep(0.008)
+            if want_enter:
+                tap(fd, KEY_ENTER, 0.02)
+        else:
+            raise RuntimeError("unknown keyboard mode: %s" % mode)
+        time.sleep(0.05)
+        return 0
+    finally:
+        if fd is not None:
+            try:
+                fcntl.ioctl(fd, UI_DEV_DESTROY)
+            except Exception:
+                pass
+            os.close(fd)
+
+try:
+    sys.exit(main())
+except Exception as exc:
+    sys.stderr.write("uinput keyboard failed: %s\n" % exc)
+    sys.exit(1)
+"#;
+
+pub const KEY_TAB: u32 = 15;
+pub const KEY_ENTER: u32 = 28;
+pub const KEY_BACKSPACE: u32 = 14;
+pub const KEY_SPACE: u32 = 57;
+pub const KEY_LEFTSHIFT: u32 = 42;
+pub const KEY_LEFTCTRL: u32 = 29;
+pub const KEY_V: u32 = 47;
+pub const KEY_DELETE: u32 = 111;
+pub const KEY_UP: u32 = 103;
+pub const KEY_DOWN: u32 = 108;
+pub const KEY_LEFT: u32 = 105;
+pub const KEY_RIGHT: u32 = 106;
+pub const KEY_HOME: u32 = 102;
+pub const KEY_END: u32 = 107;
+pub const KEY_PAGEUP: u32 = 104;
+pub const KEY_PAGEDOWN: u32 = 109;
+
+pub fn is_uinput_permission_denied(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("permissiondenied")
+        || lower.contains("permission denied")
+        || lower.contains("permissionerror")
+        || lower.contains("eacces")
+        || lower.contains("operation not permitted")
+}
+
+fn run_uinput_keyboard(
+    mode: &str,
+    payload: &str,
+    enter: bool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let enter_flag = if enter { "1" } else { "0" };
+    let outcome = run_cli_strs(
+        "python3",
+        &["-c", UINPUT_KEY_PY, mode, payload, enter_flag],
+        timeout,
+    )?;
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(outcome.combined())
+    }
+}
+
+fn uinput_keyboard_combo(keys: &[KeyDef]) -> Result<(), String> {
+    let payload = keys
+        .iter()
+        .map(|k| k.code.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    run_uinput_keyboard("combo", &payload, false, INPUT_TIMEOUT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsciiKey {
+    pub code: u32,
+    pub shift: bool,
+}
+
+/// Map a single ASCII character to a Linux `KEY_*` code + shift state.
+pub fn ascii_char_to_key(ch: char) -> Option<AsciiKey> {
+    if !ch.is_ascii() {
+        return None;
+    }
+    let plain = |code: u32| Some(AsciiKey { code, shift: false });
+    let shifted = |code: u32| Some(AsciiKey { code, shift: true });
+    match ch {
+        '\n' | '\r' => plain(KEY_ENTER),
+        '\t' => plain(KEY_TAB),
+        ' ' => plain(KEY_SPACE),
+        'a'..='z' => {
+            let (_, code) = LETTER_CODES.iter().find(|(c, _)| *c == ch)?;
+            plain(*code)
+        }
+        'A'..='Z' => {
+            let lower = ch.to_ascii_lowercase();
+            let (_, code) = LETTER_CODES.iter().find(|(c, _)| *c == lower)?;
+            shifted(*code)
+        }
+        '1'..='9' => {
+            let (_, code) = DIGIT_CODES.iter().find(|(c, _)| *c == ch)?;
+            plain(*code)
+        }
+        '0' => plain(11),
+        '-' => plain(12),
+        '=' => plain(13),
+        '[' => plain(26),
+        ']' => plain(27),
+        ';' => plain(39),
+        '\'' => plain(40),
+        '`' => plain(41),
+        '\\' => plain(43),
+        ',' => plain(51),
+        '.' => plain(52),
+        '/' => plain(53),
+        '!' => shifted(2),
+        '@' => shifted(3),
+        '#' => shifted(4),
+        '$' => shifted(5),
+        '%' => shifted(6),
+        '^' => shifted(7),
+        '&' => shifted(8),
+        '*' => shifted(9),
+        '(' => shifted(10),
+        ')' => shifted(11),
+        '_' => shifted(12),
+        '+' => shifted(13),
+        '{' => shifted(26),
+        '}' => shifted(27),
+        ':' => shifted(39),
+        '"' => shifted(40),
+        '~' => shifted(41),
+        '|' => shifted(43),
+        '<' => shifted(51),
+        '>' => shifted(52),
+        '?' => shifted(53),
+        _ => None,
+    }
+}
+
+pub fn ascii_text_to_keys(text: &str) -> Result<Vec<AsciiKey>, String> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if !ch.is_ascii() {
+            return Err(format!("Non-ASCII character U+{:04X}", ch as u32));
+        }
+        let key = ascii_char_to_key(ch)
+            .ok_or_else(|| format!("Unsupported ASCII character U+{:04X}", ch as u32))?;
+        out.push(key);
+    }
+    Ok(out)
+}
+
+fn uinput_type_text(text: &str, enter: bool) -> Result<(), String> {
+    let keys = ascii_text_to_keys(text)?;
+    let payload = keys
+        .iter()
+        .map(|k| {
+            if k.shift {
+                format!("s{}", k.code)
+            } else {
+                k.code.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let timeout = INPUT_TIMEOUT
+        + Duration::from_millis((keys.len() as u64).saturating_mul(12))
+            .min(Duration::from_secs(25));
+    run_uinput_keyboard("type", &payload, enter, timeout)
+}
+
+fn run_clipboard_tool(program: &str, args: &[&str], text: &str) -> Result<(), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {}", program, e))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{} stdin unavailable", program))?;
+    let data = text.as_bytes().to_vec();
+    let writer = thread::spawn(move || {
+        let _ = stdin.write_all(&data);
+        let _ = stdin.flush();
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + INPUT_TIMEOUT;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer.join();
+                    return Err(format!(
+                        "{} timed out after {}s",
+                        program,
+                        INPUT_TIMEOUT.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let _ = writer.join();
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
+        if detail.is_empty() {
+            Err(format!("{} exited with {:?}", program, status.code()))
+        } else {
+            Err(format!("{}: {}", program, detail))
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    let candidates: &[(&str, &[&str], &str)] = &[
+        ("wl-copy", &[], "wl-copy"),
+        ("xclip", &["-selection", "clipboard"], "xclip"),
+        ("xsel", &["-b"], "xsel"),
+    ];
+    let mut errors = Vec::new();
+    for (program, args, label) in candidates {
+        match run_clipboard_tool(program, args, text) {
+            Ok(()) => return Ok(label),
+            Err(err) => errors.push(err),
+        }
+    }
+    Err(format!("clipboard copy failed: {}", errors.join("; ")))
+}
+
 fn press_enter(backend: &str) -> Result<(), String> {
     if backend == "ydotool" {
         if ydotool_is_legacy() {
@@ -1717,35 +2056,118 @@ fn xdotool_type_text(text: &str) -> Result<(), String> {
     }
 }
 
+fn send_enter_with_fallback(prefix: &str) -> Result<&'static str, String> {
+    let enter_keys = parse_key_combo("Enter", false)?;
+    match uinput_keyboard_combo(&enter_keys) {
+        Ok(()) => Ok("uinput"),
+        Err(uinput_err) => match run_ydotool_keys(&enter_keys) {
+            Ok(()) => Ok("ydotool"),
+            Err(ydotool_err) => match run_xdotool_keys(&enter_keys) {
+                Ok(()) => Ok("xdotool"),
+                Err(xdotool_err) => Err(format!(
+                    "{}: uinput: {}; ydotool: {}; xdotool: {}",
+                    prefix, uinput_err, ydotool_err, xdotool_err
+                )),
+            },
+        },
+    }
+}
+
 pub fn gui_type(text: &str, enter: bool) -> Result<String, String> {
     ensure_not_read_only()?;
     ensure_display_env();
     if text.is_empty() && !enter {
         return Err("Missing field: text".to_string());
     }
-    let mut backend = "none";
-    if !text.is_empty() {
-        match ydotool_type_text(text) {
-            Ok(()) => backend = "ydotool",
-            Err(ydotool_err) => match xdotool_type_text(text) {
-                Ok(()) => backend = "xdotool",
-                Err(xdotool_err) => {
-                    return Err(format!(
-                        "type failed: ydotool: {}; xdotool: {}",
-                        ydotool_err, xdotool_err
+    let chars = text.chars().count();
+    if text.is_empty() {
+        send_enter_with_fallback("enter failed")?;
+        return Ok("Typed 0 chars + Enter via uinput".to_string());
+    }
+
+    if !text.is_ascii() {
+        let clipboard_backend = copy_to_clipboard(text)?;
+        let paste_keys = parse_key_combo("Ctrl+V", false)?;
+        let paste_backend = match uinput_keyboard_combo(&paste_keys) {
+            Ok(()) => "uinput",
+            Err(uinput_err) => match run_ydotool_keys(&paste_keys) {
+                Ok(()) => "ydotool",
+                Err(ydotool_err) => match run_xdotool_keys(&paste_keys) {
+                    Ok(()) => "xdotool",
+                    Err(xdotool_err) => {
+                        return Err(format!(
+                            "type failed: clipboard copied via {} but paste failed: uinput: {}; ydotool: {}; xdotool: {}",
+                            clipboard_backend, uinput_err, ydotool_err, xdotool_err
+                        ))
+                    }
+                },
+            },
+        };
+        if enter {
+            send_enter_with_fallback("type failed: pasted text but enter failed")?;
+        }
+        if enter {
+            Ok(format!(
+                "Pasted {} chars via {} + clipboard {} + Enter",
+                chars, paste_backend, clipboard_backend
+            ))
+        } else {
+            Ok(format!(
+                "Pasted {} chars via {} + clipboard {}",
+                chars, paste_backend, clipboard_backend
+            ))
+        }
+    } else {
+        match uinput_type_text(text, enter) {
+            Ok(()) => {
+                if enter {
+                    Ok(format!("Typed {} chars + Enter via uinput", chars))
+                } else {
+                    Ok(format!("Typed {} chars via uinput", chars))
+                }
+            }
+            Err(uinput_err) => {
+                let backend = match ydotool_type_text(text) {
+                    Ok(()) => "ydotool",
+                    Err(ydotool_err) => match xdotool_type_text(text) {
+                        Ok(()) => "xdotool",
+                        Err(xdotool_err) => {
+                            return Err(format!(
+                                "type failed: uinput: {}; ydotool: {}; xdotool: {}",
+                                uinput_err, ydotool_err, xdotool_err
+                            ))
+                        }
+                    },
+                };
+                if enter {
+                    press_enter(if backend == "xdotool" { "xdotool" } else { "ydotool" })
+                        .map_err(|err| format!("type failed: uinput: {}; {}", uinput_err, err))?;
+                }
+                if enter {
+                    Ok(format!(
+                        "Typed {} chars + Enter via {} (uinput fallback: {})",
+                        chars,
+                        backend,
+                        if is_uinput_permission_denied(&uinput_err) {
+                            "PermissionDenied"
+                        } else {
+                            "unavailable"
+                        }
+                    ))
+                } else {
+                    Ok(format!(
+                        "Typed {} chars via {} (uinput fallback: {})",
+                        chars,
+                        backend,
+                        if is_uinput_permission_denied(&uinput_err) {
+                            "PermissionDenied"
+                        } else {
+                            "unavailable"
+                        }
                     ))
                 }
-            },
+            }
         }
-    }
-    if enter {
-        press_enter(if backend == "xdotool" { "xdotool" } else { "ydotool" })?;
-    }
-    let chars = text.chars().count();
-    if enter {
-        Ok(format!("Typed {} chars + Enter via {}", chars, backend))
-    } else {
-        Ok(format!("Typed {} chars via {}", chars, backend))
     }
 }
 
@@ -2070,14 +2492,33 @@ pub fn gui_key(combo: &str, force: bool) -> Result<String, String> {
     ensure_not_read_only()?;
     ensure_display_env();
     let keys = parse_key_combo(combo, force)?;
-    match run_ydotool_keys(&keys) {
-        Ok(()) => Ok(format!("Sent key {} via ydotool", combo.trim())),
-        Err(ydotool_err) => match run_xdotool_keys(&keys) {
-            Ok(()) => Ok(format!("Sent key {} via xdotool", combo.trim())),
-            Err(xdotool_err) => Err(format!(
-                "key failed: ydotool: {}; xdotool: {}",
-                ydotool_err, xdotool_err
+    match uinput_keyboard_combo(&keys) {
+        Ok(()) => Ok(format!("Sent key {} via uinput", combo.trim())),
+        Err(uinput_err) => match run_ydotool_keys(&keys) {
+            Ok(()) => Ok(format!(
+                "Sent key {} via ydotool (uinput fallback: {})",
+                combo.trim(),
+                if is_uinput_permission_denied(&uinput_err) {
+                    "PermissionDenied"
+                } else {
+                    "unavailable"
+                }
             )),
+            Err(ydotool_err) => match run_xdotool_keys(&keys) {
+                Ok(()) => Ok(format!(
+                    "Sent key {} via xdotool (uinput fallback: {})",
+                    combo.trim(),
+                    if is_uinput_permission_denied(&uinput_err) {
+                        "PermissionDenied"
+                    } else {
+                        "unavailable"
+                    }
+                )),
+                Err(xdotool_err) => Err(format!(
+                    "key failed: uinput: {}; ydotool: {}; xdotool: {}",
+                    uinput_err, ydotool_err, xdotool_err
+                )),
+            },
         },
     }
 }
@@ -2087,11 +2528,11 @@ pub fn gui_category_signatures() -> String {
     [
         "GUI (Linux desktop Context Firewall; outputs wrapped in <untrusted_gui_content>):",
         "- gui_windows {} -> compact numbered list: [id] AppName — \"Window Title\" (x, y, w, h) via AT-SPI2/wmctrl (<=30 windows, <=2500B).",
-        "- gui_inspect { app?: String, query?: String, max_depth?: Int } -> AT-SPI2 tree of active/named window (depth 8, <=400 nodes): role/name/states/center/rect; query ranks via BM25 top-20 (<=3000B).",
+        "- gui_inspect { app?: String, query?: String, max_depth?: Int } -> AT-SPI2 tree of active/named window (depth 8, <=400 nodes): role/name/states/center/rect, hidden/invalid-geometry nodes skipped; query ranks via BM25 top-20 (<=3000B).",
         "- gui_ocr { query?: String, lang?: String } -> screenshot -> tesseract TSV (default lang \"rus+eng\"), words grouped into lines with center coords; query ranks via BM25; never puts images in context (<=3000B).",
-        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\" } -> move cursor + click via ydotool/xdotool (0..=16384).",
-        "- gui_type { text: String, enter?: Bool } -> type text via ydotool/xdotool; enter: true presses Enter.",
-        "- gui_key { combo: String, force?: Bool } -> key combo (Enter, Escape, Tab, Ctrl+L, Ctrl+C, Ctrl+V, Alt+Tab, Super); blocks Ctrl+Alt+Del, Ctrl+Alt+F1..F12, and Alt+F4 unless force: true.",
+        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\" } -> move cursor + click via ydotool/uinput/xdotool (0..=16384).",
+        "- gui_type { text: String, enter?: Bool } -> type text via /dev/uinput (ASCII; non-ASCII via clipboard + Ctrl+V), fallback ydotool/xdotool; enter: true presses Enter.",
+        "- gui_key { combo: String, force?: Bool } -> key combo via /dev/uinput (fallback ydotool/xdotool): Enter, Escape, Tab, Ctrl+L, Ctrl+C, Ctrl+V, Alt+Tab, Super; blocks Ctrl+Alt+Del, Ctrl+Alt+F1..F12, and Alt+F4 unless force: true.",
         "Read-only mode (--read-only / ZTMCP_READ_ONLY=1) allows only gui_windows, gui_inspect, gui_ocr.",
     ]
     .join("\n")
@@ -2421,5 +2862,160 @@ entry\tSearch query\t300\t50\t200\t28\teditable\n";
         );
         let modern = ydotool_type_args("-x", false);
         assert_eq!(modern, vec!["type", "--key-delay", "20", "--", "-x"]);
+    }
+
+    #[test]
+    fn gui_key_combos_map_to_linux_key_codes() {
+        let codes = |combo: &str| -> Vec<u32> {
+            parse_key_combo(combo, false)
+                .unwrap_or_else(|e| panic!("{combo}: {e}"))
+                .iter()
+                .map(|k| k.code)
+                .collect()
+        };
+        assert_eq!(codes("Enter"), vec![KEY_ENTER]);
+        assert_eq!(codes("Escape"), vec![1]);
+        assert_eq!(codes("Tab"), vec![KEY_TAB]);
+        assert_eq!(codes("Shift+Tab"), vec![KEY_LEFTSHIFT, KEY_TAB]);
+        assert_eq!(codes("BackSpace"), vec![KEY_BACKSPACE]);
+        assert_eq!(codes("Delete"), vec![KEY_DELETE]);
+        assert_eq!(codes("Space"), vec![KEY_SPACE]);
+        assert_eq!(codes("Up"), vec![KEY_UP]);
+        assert_eq!(codes("Down"), vec![KEY_DOWN]);
+        assert_eq!(codes("Left"), vec![KEY_LEFT]);
+        assert_eq!(codes("Right"), vec![KEY_RIGHT]);
+        assert_eq!(codes("Home"), vec![KEY_HOME]);
+        assert_eq!(codes("End"), vec![KEY_END]);
+        assert_eq!(codes("PageUp"), vec![KEY_PAGEUP]);
+        assert_eq!(codes("PageDown"), vec![KEY_PAGEDOWN]);
+        assert_eq!(codes("F1"), vec![59]);
+        assert_eq!(codes("F10"), vec![68]);
+        assert_eq!(codes("F11"), vec![87]);
+        assert_eq!(codes("F12"), vec![88]);
+        assert_eq!(codes("Ctrl+A"), vec![KEY_LEFTCTRL, 30]);
+        assert_eq!(codes("Ctrl+Z"), vec![KEY_LEFTCTRL, 44]);
+        assert_eq!(codes("Alt+Tab"), vec![56, KEY_TAB]);
+        assert_eq!(codes("Super"), vec![125]);
+        assert_eq!(codes("Super+L"), vec![125, 38]);
+        assert_eq!(
+            parse_key_combo("Alt+F4", true).unwrap()[1].code,
+            62
+        );
+        assert!(parse_key_combo("Ctrl+Alt+Del", true).is_err());
+        assert!(parse_key_combo("Ctrl+Alt+F12", true).is_err());
+        assert!(parse_key_combo("Alt+F4", false).is_err());
+    }
+
+    #[test]
+    fn ascii_shift_table_covers_uppercase_digits_and_symbols() {
+        let lower = ascii_char_to_key('a').unwrap();
+        assert_eq!(lower, AsciiKey { code: 30, shift: false });
+        let upper = ascii_char_to_key('A').unwrap();
+        assert_eq!(upper, AsciiKey { code: 30, shift: true });
+        assert_eq!(ascii_char_to_key('z').unwrap(), AsciiKey { code: 44, shift: false });
+        assert_eq!(ascii_char_to_key('Z').unwrap(), AsciiKey { code: 44, shift: true });
+        assert_eq!(ascii_char_to_key('1').unwrap(), AsciiKey { code: 2, shift: false });
+        assert_eq!(ascii_char_to_key('0').unwrap(), AsciiKey { code: 11, shift: false });
+        assert_eq!(ascii_char_to_key(' ').unwrap(), AsciiKey { code: KEY_SPACE, shift: false });
+        assert_eq!(ascii_char_to_key('\n').unwrap(), AsciiKey { code: KEY_ENTER, shift: false });
+
+        let shifted = [
+            ('!', 2),
+            ('@', 3),
+            ('#', 4),
+            ('$', 5),
+            ('%', 6),
+            ('^', 7),
+            ('&', 8),
+            ('*', 9),
+            ('(', 10),
+            (')', 11),
+            ('_', 12),
+            ('+', 13),
+            ('{', 26),
+            ('}', 27),
+            ('|', 43),
+            (':', 39),
+            ('"', 40),
+            ('~', 41),
+            ('<', 51),
+            ('>', 52),
+            ('?', 53),
+        ];
+        for (ch, code) in shifted {
+            let key = ascii_char_to_key(ch).unwrap_or_else(|| panic!("missing {ch}"));
+            assert_eq!(key, AsciiKey { code, shift: true }, "char {ch}");
+        }
+        let plain = [
+            ('-', 12),
+            ('=', 13),
+            ('[', 26),
+            (']', 27),
+            (';', 39),
+            ('\'', 40),
+            ('`', 41),
+            ('\\', 43),
+            (',', 51),
+            ('.', 52),
+            ('/', 53),
+        ];
+        for (ch, code) in plain {
+            assert_eq!(
+                ascii_char_to_key(ch).unwrap(),
+                AsciiKey { code, shift: false },
+                "char {ch}"
+            );
+        }
+        assert_eq!(
+            ascii_text_to_keys("Hi!").unwrap(),
+            vec![
+                AsciiKey { code: 35, shift: true },
+                AsciiKey { code: 23, shift: false },
+                AsciiKey { code: 2, shift: true },
+            ]
+        );
+        assert!(ascii_char_to_key('П').is_none());
+        assert!(ascii_text_to_keys("Привет").is_err());
+        assert!(ascii_text_to_keys("!@#$%^&*()_+{}|:\"<>?~").is_ok());
+    }
+
+    #[test]
+    fn inspect_filters_hidden_min_int_geometry_unless_focused() {
+        let dump = "label\tHidden min\t-2147483648\t-2147483648\t10\t10\t\n\
+label\tHidden neg\t-20000\t0\t10\t10\t\n\
+label\tZero width\t10\t10\t0\t10\t\n\
+push button\tFocused hidden\t-2147483648\t-2147483648\t10\t10\tfocused\n\
+push button\tVisible\t100\t200\t80\t30\t\n";
+        let nodes = parse_atspi_nodes(dump);
+        let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["Focused hidden", "Visible"], "{nodes:?}");
+        assert!(nodes[0].focused && !nodes[1].focused);
+
+        let hidden = GuiNode {
+            role: "label".to_string(),
+            name: "Manual hidden".to_string(),
+            x: i32::MIN,
+            y: i32::MIN,
+            w: 100,
+            h: 20,
+            focused: false,
+            checked: false,
+            editable: false,
+            depth: 0,
+        };
+        let focused_hidden = GuiNode {
+            name: "Manual focused".to_string(),
+            focused: true,
+            ..hidden.clone()
+        };
+        let out = format_inspect_nodes(&[hidden.clone(), focused_hidden.clone()], None);
+        assert!(!out.contains("Manual hidden"), "{out}");
+        assert!(out.contains("Manual focused"), "{out}");
+        assert!(has_valid_screen_geometry(&focused_hidden));
+        assert!(!has_valid_screen_geometry(&hidden));
+        assert!(is_uinput_permission_denied(
+            "PermissionDenied: cannot open /dev/uinput: [Errno 13] Permission denied"
+        ));
+        assert!(!is_uinput_permission_denied("uinput keyboard failed: No such file"));
     }
 }
