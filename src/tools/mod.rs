@@ -226,7 +226,13 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             let app = extract_string_field(args_str, "app").filter(|s| !s.trim().is_empty());
             let query = extract_string_field(args_str, "query").filter(|s| !s.trim().is_empty());
             let max_depth = extract_usize(args_str, "max_depth");
-            crate::gui::gui_inspect(app.as_deref(), query.as_deref(), max_depth)?
+            let max_bytes = extract_usize(args_str, "max_bytes");
+            crate::gui::gui_inspect_with_max_bytes(
+                app.as_deref(),
+                query.as_deref(),
+                max_depth,
+                max_bytes,
+            )?
         }
         "gui_ocr" => {
             let query = extract_string_field(args_str, "query").filter(|s| !s.trim().is_empty());
