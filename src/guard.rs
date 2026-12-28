@@ -17,10 +17,29 @@ fn spill_threshold_bytes() -> usize {
     parse_spill_threshold(raw.as_deref())
 }
 
+const GUI_READONLY_MAX_REPEATS: usize = 4;
+
+fn command_name(normalized: &str) -> &str {
+    normalized
+        .split('{')
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+fn is_gui_mutating_command(name: &str) -> bool {
+    matches!(name, "gui_click" | "gui_type" | "gui_key" | "gui_focus")
+}
+
+fn is_gui_readonly_command(name: &str) -> bool {
+    matches!(name, "gui_windows" | "gui_inspect" | "gui_ocr")
+}
+
 pub struct LoopGuard {
     exact_history: HashSet<String>,
     recent_window: VecDeque<String>,
     consecutive_errors: usize,
+    gui_readonly_repeat: Option<(String, usize)>,
 }
 
 impl LoopGuard {
@@ -29,11 +48,47 @@ impl LoopGuard {
             exact_history: HashSet::new(),
             recent_window: VecDeque::with_capacity(8),
             consecutive_errors: 0,
+            gui_readonly_repeat: None,
         }
+    }
+
+    /// A mutating GUI action changes the screen, so previous read-only polls
+    /// (`gui_windows` / `gui_inspect` / `gui_ocr`) must become callable again.
+    pub fn reset_gui_readonly_history(&mut self) {
+        self.gui_readonly_repeat = None;
+        self.exact_history
+            .retain(|cmd| !is_gui_readonly_command(command_name(cmd)));
+        self.recent_window
+            .retain(|cmd| !is_gui_readonly_command(command_name(cmd)));
     }
 
     pub fn check_and_record(&mut self, cmd: &str) -> Result<(), String> {
         let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+        let name = command_name(&normalized).to_string();
+
+        if is_gui_readonly_command(&name) {
+            if self.consecutive_errors >= 3 {
+                self.consecutive_errors = 0;
+                return Err("LoopGuard circuit breaker tripped after 3 consecutive errors; retry with correct syntax.".to_string());
+            }
+            let repeats = match &self.gui_readonly_repeat {
+                Some((last, count)) if last == &normalized => *count + 1,
+                _ => 1,
+            };
+            if repeats > GUI_READONLY_MAX_REPEATS {
+                return Err(format!(
+                    "LoopGuard blocked repeated GUI poll (>{} identical calls in a row): {}",
+                    GUI_READONLY_MAX_REPEATS, normalized
+                ));
+            }
+            self.gui_readonly_repeat = Some((normalized.clone(), repeats));
+            if self.recent_window.len() == 8 {
+                self.recent_window.pop_front();
+            }
+            self.recent_window.push_back(normalized);
+            return Ok(());
+        }
+
         if self.exact_history.contains(&normalized) {
             return Err(format!("LoopGuard blocked exact duplicate call: {}", normalized));
         }
@@ -54,6 +109,9 @@ impl LoopGuard {
         }
         self.recent_window.push_back(normalized.clone());
         self.exact_history.insert(normalized);
+        if is_gui_mutating_command(&name) {
+            self.reset_gui_readonly_history();
+        }
         Ok(())
     }
 
@@ -225,6 +283,53 @@ mod tests {
         assert!(content.starts_with("<untrusted_web_content source=\"https://example.test/\">"));
         assert!(content.ends_with("</untrusted_web_content>"));
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn gui_readonly_allows_four_identical_polls_then_blocks() {
+        let mut guard = LoopGuard::new();
+        for i in 1..=4 {
+            assert!(
+                guard.check_and_record(r#"gui_windows {}"#).is_ok(),
+                "poll {i} should be allowed"
+            );
+        }
+        let err = guard
+            .check_and_record(r#"gui_windows {}"#)
+            .expect_err("5th identical GUI poll must be blocked");
+        assert!(err.contains("repeated GUI poll"), "{err}");
+        assert!(guard.check_and_record(r#"gui_inspect { app: "gedit" }"#).is_ok());
+        assert!(guard.check_and_record(r#"gui_ocr { query: "list all" }"#).is_ok());
+    }
+
+    #[test]
+    fn gui_mutating_actions_reset_readonly_poll_counter() {
+        for mutation in [
+            r#"gui_click { x: 10, y: 20 }"#,
+            r#"gui_key { combo: "Ctrl+S" }"#,
+            r#"gui_focus { app: "gedit" }"#,
+        ] {
+            let mut guard = LoopGuard::new();
+            for _ in 0..4 {
+                assert!(guard.check_and_record(r#"gui_inspect { app: "gedit" }"#).is_ok());
+            }
+            assert!(guard.check_and_record(r#"gui_inspect { app: "gedit" }"#).is_err());
+            assert!(guard.check_and_record(mutation).is_ok(), "{mutation}");
+            assert!(
+                guard.check_and_record(r#"gui_inspect { app: "gedit" }"#).is_ok(),
+                "read-only GUI poll must be allowed after {mutation}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_gui_exact_duplicate_is_still_blocked() {
+        let mut guard = LoopGuard::new();
+        assert!(guard.check_and_record("read_file { path: \"a\" }").is_ok());
+        let err = guard
+            .check_and_record("read_file { path: \"a\" }")
+            .expect_err("non-GUI duplicate must stay blocked");
+        assert!(err.contains("exact duplicate"), "{err}");
     }
 
 }

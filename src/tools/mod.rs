@@ -108,6 +108,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
                 | "gui_click"
                 | "gui_type"
                 | "gui_key"
+                | "gui_focus"
         )
     {
         return Err("PermissionDenied: ztmcp is running in read-only mode".to_string());
@@ -244,7 +245,12 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
                 .parse::<i64>()
                 .map_err(|_| format!("Invalid field: y ({})", y_raw))?;
             let button = extract_string_field(args_str, "button");
-            crate::gui::gui_click(x, y, button.as_deref())?
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_click_with_app(x, y, button.as_deref(), app.as_deref())?
+        }
+        "gui_focus" => {
+            let app = extract_string_field(args_str, "app").ok_or("Missing field: app")?;
+            crate::gui::gui_focus(&app)?
         }
         "gui_type" => {
             let text = extract_field(args_str, "text").ok_or("Missing field: text")?;
@@ -908,6 +914,33 @@ mod tests {
             .status()
             .expect("spawn isolated read-only test child");
         assert!(status.success(), "read-only child test failed");
+    }
+
+    #[test]
+    fn load_cat_gui_lists_all_seven_tools() {
+        let workers = TaskManager::default();
+        let out = execute_command(r#"load_cat { cat: "gui" }"#, &workers)
+            .expect("load_cat gui must be known");
+        assert!(!out.contains("Unknown category"), "{out}");
+        for signature in [
+            "- gui_windows {}",
+            "- gui_focus { app: String }",
+            "- gui_inspect {",
+            "- gui_ocr {",
+            "- gui_click {",
+            "- gui_type {",
+            "- gui_key {",
+        ] {
+            assert!(out.contains(signature), "missing {signature}: {out}");
+        }
+    }
+
+    #[test]
+    fn load_cat_unknown_category_lists_gui_as_available() {
+        let workers = TaskManager::default();
+        let out = execute_command(r#"load_cat { cat: "nope" }"#, &workers).unwrap();
+        assert!(out.contains("Unknown category 'nope'"), "{out}");
+        assert!(out.contains("gui"), "{out}");
     }
 
 }

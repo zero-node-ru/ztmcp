@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -29,10 +30,23 @@ pub const GUI_OCR_MAX_BYTES: usize = 3000;
 pub const DEFAULT_OCR_LANG: &str = "rus+eng";
 pub const INSPECT_DEFAULT_DEPTH: usize = 8;
 pub const INSPECT_MAX_NODES: usize = 400;
-pub const OCR_MIN_CONFIDENCE: f32 = 40.0;
+pub const OCR_MIN_CONFIDENCE: f32 = 25.0;
+pub const OCR_POST_INPUT_DELAY_MS: u64 = 150;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
+
+static OCR_INPUT_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn mark_input_action() {
+    OCR_INPUT_PENDING.store(true, Ordering::SeqCst);
+}
+
+fn wait_after_input_before_ocr() {
+    if OCR_INPUT_PENDING.swap(false, Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(OCR_POST_INPUT_DELAY_MS));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Environment and read-only guards
@@ -656,6 +670,296 @@ pub fn gui_windows() -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Window activation (`gui_focus`)
+// ---------------------------------------------------------------------------
+
+const FOCUS_PY: &str = r#"
+import sys
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception as exc:
+    sys.stderr.write(str(exc))
+    sys.exit(2)
+
+target = (sys.argv[1] if len(sys.argv) > 1 else '').strip().lower()
+if not target:
+    sys.exit(3)
+
+def clean(value):
+    if value is None:
+        return ''
+    return ' '.join(str(value).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
+
+def is_window(node):
+    try:
+        return (node.get_role_name() or '').lower() in (
+            'frame', 'dialog', 'window', 'alert', 'file chooser'
+        )
+    except Exception:
+        return False
+
+def attempt_focus(node):
+    # Component.grab_focus() on frame/window.
+    for attr in ('get_component_iface', 'get_component', 'queryComponent'):
+        fn = getattr(node, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            comp = fn()
+        except Exception:
+            comp = None
+        if comp is None:
+            continue
+        grab = getattr(comp, 'grab_focus', None)
+        if callable(grab):
+            try:
+                result = grab()
+                if result is not False:
+                    return True
+            except Exception:
+                pass
+    # Atspi.Action fallback (activate/default action).
+    for attr in ('get_action_iface', 'get_action', 'queryAction'):
+        fn = getattr(node, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            act = fn()
+        except Exception:
+            act = None
+        if act is None:
+            continue
+        try:
+            count = int(act.get_n_actions())
+        except Exception:
+            count = 1
+        for idx in range(max(1, count)):
+            try:
+                act.do_action(idx)
+                return True
+            except Exception:
+                continue
+    return False
+
+desktop = Atspi.get_desktop(0)
+if desktop is None:
+    sys.exit(4)
+matches = 0
+for ai in range(desktop.get_child_count()):
+    try:
+        app = desktop.get_child_at_index(ai)
+    except Exception:
+        continue
+    if app is None:
+        continue
+    aname = clean(app.get_name())
+    try:
+        count = app.get_child_count()
+    except Exception:
+        count = 0
+    for wi in range(count):
+        try:
+            win = app.get_child_at_index(wi)
+        except Exception:
+            continue
+        if win is None or not is_window(win):
+            continue
+        wname = clean(win.get_name())
+        if target in aname.lower() or target in wname.lower():
+            matches += 1
+            if attempt_focus(win):
+                print("focused_atspi\t%s\t%s" % (aname, wname))
+                sys.exit(0)
+sys.exit(4 if matches else 3)
+"#;
+
+/// Validate user-supplied `gui_focus { app }` target (non-empty, bounded,
+/// no control characters).
+pub fn validate_focus_app(app: &str) -> Result<String, String> {
+    let trimmed = app.trim();
+    if trimmed.is_empty() {
+        return Err("Missing field: app".to_string());
+    }
+    if trimmed.len() > 256 {
+        return Err("Invalid field: app (too long)".to_string());
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err("Invalid field: app (control characters)".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Find the first window whose app name or title contains `app`
+/// (case-insensitive).
+pub fn select_focus_window(windows: &[GuiWindow], app: &str) -> Option<GuiWindow> {
+    let needle = app.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    windows
+        .iter()
+        .find(|window| {
+            window.app.to_lowercase().contains(&needle)
+                || window.title.to_lowercase().contains(&needle)
+        })
+        .cloned()
+}
+
+pub fn parse_focus_confirmation(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.strip_prefix("focused_atspi\t")
+            .map(|rest| rest.trim().to_string())
+            .filter(|rest| !rest.is_empty())
+    })
+}
+
+fn focus_via_atspi(app: &str) -> Result<String, String> {
+    let outcome = run_cli_strs("python3", &["-c", FOCUS_PY, app], CLI_TIMEOUT)?;
+    if let Some(confirm) = parse_focus_confirmation(&outcome.stdout) {
+        return Ok(confirm);
+    }
+    let detail = outcome.combined();
+    if detail.is_empty() {
+        Err(format!("AT-SPI2 focus failed (exit {:?})", outcome.code))
+    } else {
+        Err(format!("AT-SPI2 focus failed: {}", detail))
+    }
+}
+
+fn focus_via_gdbus_shell(app: &str) -> Result<String, String> {
+    let needle = serde_json::to_string(&app.to_lowercase())
+        .map_err(|e| format!("encode GNOME Shell target: {}", e))?;
+    let script = format!(
+        "(function(){{ const t={needle}; const ws=global.get_window_actors(); for (let i=0; i<ws.length; i++) {{ const w=ws[i].meta_window; const c=(w.get_wm_class()||'').toLowerCase(); const title=(w.get_title()||'').toLowerCase(); if ((c && c.indexOf(t)>=0) || title.indexOf(t)>=0) {{ w.activate(global.get_current_time()); return 'focus_ok:'+(w.get_wm_class()||'')+':'+(w.get_title()||''); }} }} return 'focus_none'; }})()"
+    );
+    let outcome = run_cli_strs(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.Shell",
+            "--object-path",
+            "/org/gnome/Shell",
+            "--method",
+            "org.gnome.Shell.Eval",
+            &script,
+        ],
+        CLI_TIMEOUT,
+    )?;
+    let combined = outcome.combined();
+    if outcome.success && combined.contains("focus_ok:") {
+        Ok(combined)
+    } else if combined.is_empty() {
+        Err("gdbus GNOME Shell Eval returned no output (unsafe_mode unavailable?)".to_string())
+    } else {
+        Err(format!(
+            "gdbus GNOME Shell Eval failed (unsafe_mode unavailable?): {}",
+            combined
+        ))
+    }
+}
+
+fn focus_via_wmctrl(app: &str) -> Result<(), String> {
+    let outcome = run_cli_strs("wmctrl", &["-a", app], INPUT_TIMEOUT)?;
+    if cli_effective_ok(&outcome) {
+        Ok(())
+    } else {
+        Err(format!("wmctrl -a failed: {}", outcome.combined()))
+    }
+}
+
+fn focus_via_xdotool(app: &str) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for flag in ["--name", "--class"] {
+        match run_cli_strs("xdotool", &["search", "--onlyvisible", flag, app], CLI_TIMEOUT) {
+            Ok(outcome) if outcome.success => {
+                if let Some(id) = outcome
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && line.chars().all(|ch| ch.is_ascii_digit()))
+                {
+                    let activate = run_cli_strs("xdotool", &["windowactivate", id], INPUT_TIMEOUT)?;
+                    if cli_effective_ok(&activate) {
+                        return Ok(());
+                    }
+                    errors.push(format!("xdotool windowactivate {}: {}", id, activate.combined()));
+                } else {
+                    errors.push(format!("xdotool search {} produced no window id", flag));
+                }
+            }
+            Ok(outcome) => errors.push(format!("xdotool search {}: {}", flag, outcome.combined())),
+            Err(err) => errors.push(format!("xdotool search {}: {}", flag, err)),
+        }
+    }
+    Err(format!("xdotool activation failed: {}", errors.join("; ")))
+}
+
+/// Activate a window matching `app` (case-insensitive substring of app name or
+/// title) via AT-SPI2 focus, GNOME Shell D-Bus Eval, wmctrl, or xdotool.
+pub fn gui_focus(app: &str) -> Result<String, String> {
+    ensure_not_read_only()?;
+    ensure_display_env();
+    let target = validate_focus_app(app)?;
+
+    let mut windows: Vec<GuiWindow> = Vec::new();
+    if let Ok(found) = windows_via_atspi() {
+        windows.extend(found);
+    }
+    if select_focus_window(&windows, &target).is_none() {
+        if let Ok(found) = windows_via_wmctrl() {
+            windows.extend(found);
+        }
+    }
+    if select_focus_window(&windows, &target).is_none() {
+        if let Ok(found) = windows_via_gdbus() {
+            windows.extend(found);
+        }
+    }
+    if !windows.is_empty() && select_focus_window(&windows, &target).is_none() {
+        return Err(format!("No GUI window matching '{}'", target));
+    }
+
+    let mut errors = Vec::new();
+    match focus_via_atspi(&target) {
+        Ok(confirm) => {
+            mark_input_action();
+            return Ok(format!("Focused window via AT-SPI2: {}", confirm));
+        }
+        Err(err) => errors.push(err),
+    }
+    match focus_via_gdbus_shell(&target) {
+        Ok(detail) => {
+            mark_input_action();
+            return Ok(format!("Focused window via GNOME Shell Eval: {}", detail));
+        }
+        Err(err) => errors.push(err),
+    }
+    match focus_via_wmctrl(&target) {
+        Ok(()) => {
+            mark_input_action();
+            return Ok(format!("Focused window via wmctrl: {}", target));
+        }
+        Err(err) => errors.push(err),
+    }
+    match focus_via_xdotool(&target) {
+        Ok(()) => {
+            mark_input_action();
+            return Ok(format!("Focused window via xdotool: {}", target));
+        }
+        Err(err) => errors.push(err),
+    }
+    Err(format!(
+        "focus failed for '{}': {}",
+        target,
+        errors.join("; ")
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // AT-SPI2 accessibility tree inspection
 // ---------------------------------------------------------------------------
 
@@ -1097,7 +1401,7 @@ pub struct OcrLine {
     pub cy: i32,
 }
 
-/// Parse Tesseract TSV output, dropping noise (`conf < 40` and empty words)
+/// Parse Tesseract TSV output, dropping noise (`conf < 25` and empty words)
 /// and grouping words into lines with bounding boxes and center coordinates.
 pub fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
     struct Group {
@@ -1210,8 +1514,23 @@ fn format_ocr_line(line: &OcrLine) -> String {
     )
 }
 
+/// Empty, `"list all"` and `"*"` mean "return every recognized line"
+/// without BM25 filtering.
+pub fn is_ocr_list_all_query(query: Option<&str>) -> bool {
+    match query {
+        None => true,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("list all")
+                || trimmed == "*"
+        }
+    }
+}
+
 pub fn format_ocr_lines(lines: &[OcrLine], query: Option<&str>) -> String {
-    if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+    let filtered = query.filter(|q| !is_ocr_list_all_query(Some(q)));
+    if let Some(q) = filtered {
         let ranked = rank_ocr_lines(lines, q, 20);
         if ranked.is_empty() {
             return wrap_bounded(
@@ -1298,6 +1617,7 @@ impl Drop for TempFileGuard {
 pub fn gui_ocr(query: Option<&str>, lang: Option<&str>) -> Result<String, String> {
     ensure_display_env();
     let lang = validate_ocr_lang(lang.unwrap_or(DEFAULT_OCR_LANG))?;
+    wait_after_input_before_ocr();
     let path = ocr_temp_path();
     let guard = TempFileGuard { path: path.clone() };
     if let Err(err) = take_screenshot(&guard.path) {
@@ -1448,6 +1768,7 @@ import time
 UI_SET_EVBIT = 0x40045564
 UI_SET_KEYBIT = 0x40045565
 UI_SET_ABSBIT = 0x40045567
+UI_SET_PROPBIT = 0x4004556e
 UI_DEV_SETUP = 0x405c5503
 UI_ABS_SETUP = 0x401c5504
 UI_DEV_CREATE = 0x5501
@@ -1462,6 +1783,7 @@ BTN_LEFT = 0x110
 BTN_RIGHT = 0x111
 BTN_MIDDLE = 0x112
 BUS_USB = 0x03
+INPUT_PROP_DIRECT = 0x01
 
 def emit(fd, etype, code, value):
     os.write(fd, struct.pack("llHHi", 0, 0, etype, code, value))
@@ -1493,8 +1815,13 @@ def main():
         fcntl.ioctl(fd, UI_SET_ABSBIT, ABS_X)
         fcntl.ioctl(fd, UI_SET_ABSBIT, ABS_Y)
         fcntl.ioctl(fd, UI_SET_EVBIT, EV_ABS)
+        # Mark as a direct absolute pointer/tablet so libinput/Mutter treats
+        # events as real touch/tablet coordinates instead of a relative mouse.
+        fcntl.ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT)
         setup = struct.pack("HHHH80sI", BUS_USB, 0x1234, 0x5678, 1, b"ztmcp-gui-pointer", 0)
         fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+        # struct uinput_abs_setup { __u16 code; __u16 pad; struct input_absinfo abs; }
+        # input_absinfo = { value, minimum, maximum, fuzz, flat, resolution }.
         ax = struct.pack("HH6i", ABS_X, 0, 0, 0, screen_w - 1, 0, 0, 0)
         ay = struct.pack("HH6i", ABS_Y, 0, 0, 0, screen_h - 1, 0, 0, 0)
         fcntl.ioctl(fd, UI_ABS_SETUP, ax)
@@ -1572,43 +1899,68 @@ fn xdotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), Strin
 }
 
 pub fn gui_click(x: i64, y: i64, button: Option<&str>) -> Result<String, String> {
+    gui_click_with_app(x, y, button, None)
+}
+
+/// Click at screen coordinates. When `app` is supplied, focus its window
+/// first via `gui_focus` so keyboard/pointer events do not go to the shell.
+pub fn gui_click_with_app(
+    x: i64,
+    y: i64,
+    button: Option<&str>,
+    app: Option<&str>,
+) -> Result<String, String> {
     ensure_not_read_only()?;
     ensure_display_env();
     let (x, y) = validate_coordinates(x, y)?;
     let button = normalize_button(button)?;
+    let focus_note = match app.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(target) => Some(gui_focus(target)?),
+        None => None,
+    };
     let mut errors: Vec<String> = Vec::new();
+    let mut clicked: Option<String> = None;
     if !ydotool_is_legacy() {
         match ydotool_mousemove_and_click(x, y, button) {
             Ok(()) => {
-                return Ok(format!(
+                clicked = Some(format!(
                     "Clicked {} at ({}, {}) via ydotool",
                     button, x, y
-                ))
+                ));
             }
             Err(err) => errors.push(format!("ydotool: {}", err)),
         }
     } else {
         errors.push("ydotool: legacy build has no absolute mousemove".to_string());
     }
-    match uinput_absolute_click(x, y, button) {
-        Ok(()) => {
-            return Ok(format!(
-                "Clicked {} at ({}, {}) via uinput absolute",
-                button, x, y
-            ))
-        }
-        Err(err) => errors.push(format!("uinput: {}", err)),
-    }
-    match xdotool_mousemove_and_click(x, y, button) {
-        Ok(()) => Ok(format!(
-            "Clicked {} at ({}, {}) via xdotool",
-            button, x, y
-        )),
-        Err(err) => {
-            errors.push(format!("xdotool: {}", err));
-            Err(format!("click failed: {}", errors.join("; ")))
+    if clicked.is_none() {
+        match uinput_absolute_click(x, y, button) {
+            Ok(()) => {
+                clicked = Some(format!(
+                    "Clicked {} at ({}, {}) via uinput absolute",
+                    button, x, y
+                ));
+            }
+            Err(err) => errors.push(format!("uinput: {}", err)),
         }
     }
+    if clicked.is_none() {
+        match xdotool_mousemove_and_click(x, y, button) {
+            Ok(()) => {
+                clicked = Some(format!(
+                    "Clicked {} at ({}, {}) via xdotool",
+                    button, x, y
+                ));
+            }
+            Err(err) => errors.push(format!("xdotool: {}", err)),
+        }
+    }
+    let message = clicked.ok_or_else(|| format!("click failed: {}", errors.join("; ")))?;
+    mark_input_action();
+    Ok(match focus_note {
+        Some(note) => format!("{}; {}", note, message),
+        None => message,
+    })
 }
 
 const UINPUT_KEY_PY: &str = r#"
@@ -1925,13 +2277,47 @@ fn run_clipboard_tool(program: &str, args: &[&str], text: &str) -> Result<(), St
     }
 }
 
+/// On Wayland `wl-copy` stays alive in the background serving paste
+/// requests and keeps stdout/stderr open, so waiting for process exit hangs.
+/// Feed stdin, close it, give the clipboard a short moment, and return.
+fn wl_copy_nonblocking(text: &str) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn wl-copy: {}", e))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "wl-copy stdin unavailable".to_string())?;
+    let write_result = stdin
+        .write_all(text.as_bytes())
+        .and_then(|_| stdin.flush());
+    drop(stdin);
+    if let Err(err) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("wl-copy stdin write failed: {}", err));
+    }
+    // Reap the long-lived selection daemon off the hot path.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    thread::sleep(Duration::from_millis(80));
+    Ok(())
+}
+
 fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    let mut errors = Vec::new();
+    match wl_copy_nonblocking(text) {
+        Ok(()) => return Ok("wl-copy"),
+        Err(err) => errors.push(err),
+    }
     let candidates: &[(&str, &[&str], &str)] = &[
-        ("wl-copy", &[], "wl-copy"),
         ("xclip", &["-selection", "clipboard"], "xclip"),
         ("xsel", &["-b"], "xsel"),
     ];
-    let mut errors = Vec::new();
     for (program, args, label) in candidates {
         match run_clipboard_tool(program, args, text) {
             Ok(()) => return Ok(label),
@@ -2082,8 +2468,10 @@ pub fn gui_type(text: &str, enter: bool) -> Result<String, String> {
     let chars = text.chars().count();
     if text.is_empty() {
         send_enter_with_fallback("enter failed")?;
+        mark_input_action();
         return Ok("Typed 0 chars + Enter via uinput".to_string());
     }
+    mark_input_action();
 
     if !text.is_ascii() {
         let clipboard_backend = copy_to_clipboard(text)?;
@@ -2492,6 +2880,7 @@ pub fn gui_key(combo: &str, force: bool) -> Result<String, String> {
     ensure_not_read_only()?;
     ensure_display_env();
     let keys = parse_key_combo(combo, force)?;
+    mark_input_action();
     match uinput_keyboard_combo(&keys) {
         Ok(()) => Ok(format!("Sent key {} via uinput", combo.trim())),
         Err(uinput_err) => match run_ydotool_keys(&keys) {
@@ -2528,10 +2917,11 @@ pub fn gui_category_signatures() -> String {
     [
         "GUI (Linux desktop Context Firewall; outputs wrapped in <untrusted_gui_content>):",
         "- gui_windows {} -> compact numbered list: [id] AppName — \"Window Title\" (x, y, w, h) via AT-SPI2/wmctrl (<=30 windows, <=2500B).",
+        "- gui_focus { app: String } -> activate window matching app name/title substring (case-insensitive) via AT-SPI2 grab_focus/Action, GNOME Shell Eval, wmctrl -a, or xdotool windowactivate.",
         "- gui_inspect { app?: String, query?: String, max_depth?: Int } -> AT-SPI2 tree of active/named window (depth 8, <=400 nodes): role/name/states/center/rect, hidden/invalid-geometry nodes skipped; query ranks via BM25 top-20 (<=3000B).",
-        "- gui_ocr { query?: String, lang?: String } -> screenshot -> tesseract TSV (default lang \"rus+eng\"), words grouped into lines with center coords; query ranks via BM25; never puts images in context (<=3000B).",
-        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\" } -> move cursor + click via ydotool/uinput/xdotool (0..=16384).",
-        "- gui_type { text: String, enter?: Bool } -> type text via /dev/uinput (ASCII; non-ASCII via clipboard + Ctrl+V), fallback ydotool/xdotool; enter: true presses Enter.",
+        "- gui_ocr { query?: String, lang?: String } -> screenshot -> tesseract TSV (default lang \"rus+eng\", conf >= 25), words grouped into lines with center coords; query ranks via BM25 (empty or \"list all\"/\"*\" returns all lines); waits 150ms after input; never puts images in context (<=3000B).",
+        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\", app?: String } -> optionally focus app via gui_focus, then move cursor + click via ydotool/uinput absolute/xdotool (0..=16384).",
+        "- gui_type { text: String, enter?: Bool } -> type text via /dev/uinput (ASCII; non-ASCII via non-blocking wl-copy/xclip/xsel + Ctrl+V), fallback ydotool/xdotool; enter: true presses Enter.",
         "- gui_key { combo: String, force?: Bool } -> key combo via /dev/uinput (fallback ydotool/xdotool): Enter, Escape, Tab, Ctrl+L, Ctrl+C, Ctrl+V, Alt+Tab, Super; blocks Ctrl+Alt+Del, Ctrl+Alt+F1..F12, and Alt+F4 unless force: true.",
         "Read-only mode (--read-only / ZTMCP_READ_ONLY=1) allows only gui_windows, gui_inspect, gui_ocr.",
     ]
@@ -2631,6 +3021,7 @@ mod tests {
                 r#"gui_click { x: 10, y: 20, button: "left" }"#,
                 r#"gui_type { text: "hello" }"#,
                 r#"gui_key { combo: "Enter" }"#,
+                r#"gui_focus { app: "gedit" }"#,
             ] {
                 let err = crate::tools::execute_command(cmd, &workers)
                     .expect_err("mutating GUI command must be blocked");
@@ -2639,6 +3030,7 @@ mod tests {
             assert!(matches!(gui_click(10, 20, Some("left")), Err(e) if e == expected));
             assert!(matches!(gui_type("hello", false), Err(e) if e == expected));
             assert!(matches!(gui_key("Enter", false), Err(e) if e == expected));
+            assert!(matches!(gui_focus("gedit"), Err(e) if e == expected));
             // Reads are classified as allowed even though headless display may fail.
             let out = crate::tools::execute_command(r#"load_cat { cat: "gui" }"#, &workers)
                 .expect("load_cat gui remains readable");
@@ -3017,5 +3409,89 @@ push button\tVisible\t100\t200\t80\t30\t\n";
             "PermissionDenied: cannot open /dev/uinput: [Errno 13] Permission denied"
         ));
         assert!(!is_uinput_permission_denied("uinput keyboard failed: No such file"));
+    }
+
+    #[test]
+    fn ocr_threshold_is_25_and_list_all_returns_every_line() {
+        assert_eq!(OCR_MIN_CONFIDENCE, 25.0);
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t10\t20\t50\t18\t25.0\tLowTitle\n\
+5\t1\t1\t1\t2\t1\t10\t50\t50\t18\t24.9\tTooNoisy\n\
+5\t1\t1\t1\t3\t1\t10\t80\t60\t18\t88.0\tMenu\n";
+        let lines = parse_tesseract_tsv(tsv);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().any(|line| line.text == "LowTitle"));
+        assert!(lines.iter().all(|line| line.text != "TooNoisy"));
+
+        for query in [None, Some(""), Some("list all"), Some("LIST ALL"), Some("*")] {
+            let out = format_ocr_lines(&lines, query);
+            assert!(out.starts_with("<untrusted_gui_content>"), "{out}");
+            assert!(out.contains("LowTitle"), "query={query:?}: {out}");
+            assert!(out.contains("Menu"), "query={query:?}: {out}");
+            assert!(!out.contains("No OCR lines matched query"), "{out}");
+            assert!(out.len() <= GUI_OCR_MAX_BYTES, "{} bytes", out.len());
+        }
+        let filtered = format_ocr_lines(&lines, Some("menu"));
+        assert!(filtered.contains("Menu"), "{filtered}");
+        assert!(!filtered.contains("LowTitle"), "{filtered}");
+    }
+
+    #[test]
+    fn gui_focus_validates_and_selects_windows_case_insensitively() {
+        assert_eq!(validate_focus_app("  gedit  ").unwrap(), "gedit");
+        assert!(validate_focus_app("   ").unwrap_err().contains("Missing field: app"));
+        assert!(validate_focus_app("bad\nname").unwrap_err().contains("Invalid field"));
+        assert!(validate_focus_app(&"x".repeat(257)).unwrap_err().contains("too long"));
+
+        let windows = vec![
+            GuiWindow {
+                app: "gnome-shell".to_string(),
+                title: "Top Bar".to_string(),
+                x: 0,
+                y: 0,
+                w: 1280,
+                h: 32,
+            },
+            GuiWindow {
+                app: "gedit".to_string(),
+                title: "Untitled Document 1 — gedit".to_string(),
+                x: 100,
+                y: 100,
+                w: 800,
+                h: 600,
+            },
+        ];
+        assert_eq!(select_focus_window(&windows, "GEDIT").unwrap().app, "gedit");
+        assert_eq!(
+            select_focus_window(&windows, "untitled").unwrap().title,
+            "Untitled Document 1 — gedit"
+        );
+        assert!(select_focus_window(&windows, "firefox").is_none());
+        assert!(select_focus_window(&windows, "   ").is_none());
+
+        let confirmation = parse_focus_confirmation("noise\nfocused_atspi\tgedit\tUntitled\n");
+        assert_eq!(confirmation.as_deref(), Some("gedit\tUntitled"));
+        assert!(parse_focus_confirmation("nothing").is_none());
+    }
+
+    #[test]
+    fn uinput_absolute_pointer_declares_direct_property_and_abs_ranges() {
+        assert!(ABS_CLICK_PY.contains("UI_SET_PROPBIT = 0x4004556e"));
+        assert!(ABS_CLICK_PY.contains("INPUT_PROP_DIRECT = 0x01"));
+        assert!(ABS_CLICK_PY.contains("UI_SET_PROPBIT, INPUT_PROP_DIRECT"));
+        assert!(ABS_CLICK_PY.contains("screen_w - 1"));
+        assert!(ABS_CLICK_PY.contains("screen_h - 1"));
+        let signatures = gui_category_signatures();
+        for tool in [
+            "gui_windows",
+            "gui_focus",
+            "gui_inspect",
+            "gui_ocr",
+            "gui_click",
+            "gui_type",
+            "gui_key",
+        ] {
+            assert!(signatures.contains(&format!("- {} ", tool)), "missing {tool}: {signatures}");
+        }
     }
 }
