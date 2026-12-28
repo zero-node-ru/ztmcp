@@ -41,9 +41,16 @@ pub const FOCUS_ACTIVE_VERIFY_DELAY_MS: u64 = 80;
 pub const FOCUS_OVERVIEW_SUPER_DELAY_MS: u64 = 250;
 pub const FOCUS_OVERVIEW_ENTER_DELAY_MS: u64 = 150;
 pub const OCR_SCREENSHOT_TTL_MS: u64 = 1500;
-pub const WAYLAND_ANCHOR_MIN_LEN: usize = 5;
+pub const WAYLAND_ANCHOR_MIN_LEN: usize = 10;
+pub const WAYLAND_ANCHOR_MIN_WORDS: usize = 2;
+pub const WAYLAND_ANCHOR_TITLE_MIN_LEN: usize = 8;
 pub const WAYLAND_ANCHOR_MAX_ANCHORS: usize = 3;
 pub const WAYLAND_ANCHOR_TOLERANCE_PX: i32 = 24;
+pub const WAYLAND_OFFSET_CACHE_TTL_MS: u64 = 10_000;
+pub const WAYLAND_EDGE_MARGIN_PX: i32 = 20;
+pub const WAYLAND_SCREEN_SLACK_PX: i32 = 40;
+pub const SEMANTIC_EDGE_MARGIN_PX: i32 = 12;
+pub const SEMANTIC_NEAR_TOLERANCE_PX: i32 = 36;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -849,9 +856,12 @@ def clean(value):
         return ''
     return ' '.join(str(value).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
 
+def normalize_role(value):
+    return clean(value).lower().replace('-', ' ').replace('_', ' ')
+
 def is_window(node):
     try:
-        return (node.get_role_name() or '').lower() in (
+        return normalize_role(node.get_role_name()) in (
             'frame', 'dialog', 'window', 'alert', 'file chooser'
         )
     except Exception:
@@ -868,7 +878,44 @@ def has_state(node, state_name):
         return False
 
 def is_active(node):
-    return has_state(node, 'ACTIVE')
+    return has_state(node, 'ACTIVE') or has_state(node, 'FOCUSED')
+
+def collect_windows(app):
+    # Include modal dialog/alert children of app windows, not only direct frames.
+    out = []
+    seen = set()
+    try:
+        count = app.get_child_count()
+    except Exception:
+        count = 0
+    for i in range(min(count, 120)):
+        try:
+            child = app.get_child_at_index(i)
+        except Exception:
+            child = None
+        if child is None:
+            continue
+        if is_window(child):
+            sig = (normalize_role(child.get_role_name()), clean(child.get_name()))
+            if sig not in seen:
+                seen.add(sig)
+                out.append(child)
+            try:
+                subcount = child.get_child_count()
+            except Exception:
+                subcount = 0
+            for j in range(min(subcount, 120)):
+                try:
+                    sub = child.get_child_at_index(j)
+                except Exception:
+                    sub = None
+                if sub is None or not is_window(sub):
+                    continue
+                ssig = (normalize_role(sub.get_role_name()), clean(sub.get_name()))
+                if ssig not in seen:
+                    seen.add(ssig)
+                    out.append(sub)
+    return out
 
 def is_focusable_widget(node):
     try:
@@ -970,27 +1017,29 @@ for ai in range(desktop.get_child_count()):
     if app is None:
         continue
     aname = clean(app.get_name())
-    try:
-        count = app.get_child_count()
-    except Exception:
-        count = 0
-    for wi in range(count):
-        try:
-            win = app.get_child_at_index(wi)
-        except Exception:
-            continue
-        if win is None or not is_window(win):
-            continue
+    wins = collect_windows(app)
+    if not wins:
+        continue
+    app_match = target in aname.lower() or any(target in clean(w.get_name()).lower() for w in wins)
+    if not app_match:
+        continue
+    for win in wins:
         wname = clean(win.get_name())
-        if target in aname.lower() or target in wname.lower():
-            matches += 1
-            if try_focus_and_verify(win, win):
+        if is_active(win):
+            print("already_active_atspi\t%s\t%s" % (aname, wname))
+            sys.exit(0)
+    for win in wins:
+        wname = clean(win.get_name())
+        if target not in aname.lower() and target not in wname.lower():
+            continue
+        matches += 1
+        if try_focus_and_verify(win, win):
+            print("focused_atspi\t%s\t%s" % (aname, wname))
+            sys.exit(0)
+        for candidate in focusable_descendants(win):
+            if try_focus_and_verify(win, candidate):
                 print("focused_atspi\t%s\t%s" % (aname, wname))
                 sys.exit(0)
-            for candidate in focusable_descendants(win):
-                if try_focus_and_verify(win, candidate):
-                    print("focused_atspi\t%s\t%s" % (aname, wname))
-                    sys.exit(0)
 sys.exit(4 if matches else 3)
 "#;
 
@@ -1013,21 +1062,65 @@ def clean(value):
         return ''
     return ' '.join(str(value).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
 
+def normalize_role(value):
+    return clean(value).lower().replace('-', ' ').replace('_', ' ')
+
 def is_window(node):
     try:
-        return (node.get_role_name() or '').lower() in (
+        return normalize_role(node.get_role_name()) in (
             'frame', 'dialog', 'window', 'alert', 'file chooser'
         )
     except Exception:
         return False
 
-def is_active(node):
+def has_state(node, state_name):
     try:
         ss = node.get_state_set()
-        st = getattr(Atspi.StateType, 'ACTIVE', None)
-        return st is not None and bool(ss.contains(st))
+        st = getattr(Atspi.StateType, state_name, None)
+        if st is None:
+            return False
+        return bool(ss.contains(st))
     except Exception:
         return False
+
+def is_active(node):
+    return has_state(node, 'ACTIVE') or has_state(node, 'FOCUSED')
+
+def collect_windows(app):
+    out = []
+    seen = set()
+    try:
+        count = app.get_child_count()
+    except Exception:
+        count = 0
+    for i in range(min(count, 120)):
+        try:
+            child = app.get_child_at_index(i)
+        except Exception:
+            child = None
+        if child is None:
+            continue
+        if is_window(child):
+            sig = (normalize_role(child.get_role_name()), clean(child.get_name()))
+            if sig not in seen:
+                seen.add(sig)
+                out.append(child)
+            try:
+                subcount = child.get_child_count()
+            except Exception:
+                subcount = 0
+            for j in range(min(subcount, 120)):
+                try:
+                    sub = child.get_child_at_index(j)
+                except Exception:
+                    sub = None
+                if sub is None or not is_window(sub):
+                    continue
+                ssig = (normalize_role(sub.get_role_name()), clean(sub.get_name()))
+                if ssig not in seen:
+                    seen.add(ssig)
+                    out.append(sub)
+    return out
 
 desktop = Atspi.get_desktop(0)
 if desktop is None:
@@ -1040,21 +1133,18 @@ for ai in range(desktop.get_child_count()):
     if app is None:
         continue
     aname = clean(app.get_name())
-    try:
-        count = app.get_child_count()
-    except Exception:
-        count = 0
-    for wi in range(count):
-        try:
-            win = app.get_child_at_index(wi)
-        except Exception:
-            continue
-        if win is None or not is_window(win) or not is_active(win):
+    wins = collect_windows(app)
+    if not wins:
+        continue
+    app_match = target in aname.lower() or any(target in clean(w.get_name()).lower() for w in wins)
+    if not app_match:
+        continue
+    for win in wins:
+        if not is_active(win):
             continue
         wname = clean(win.get_name())
-        if target in aname.lower() or target in wname.lower():
-            print("active_atspi\t%s\t%s" % (aname, wname))
-            sys.exit(0)
+        print("active_atspi\t%s\t%s" % (aname, wname))
+        sys.exit(0)
 sys.exit(4)
 "#;
 
@@ -1098,6 +1188,14 @@ pub fn parse_focus_confirmation(output: &str) -> Option<String> {
     })
 }
 
+pub fn parse_already_active_confirmation(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.strip_prefix("already_active_atspi\t")
+            .map(|rest| rest.trim().to_string())
+            .filter(|rest| !rest.is_empty())
+    })
+}
+
 pub fn parse_active_confirmation(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         line.strip_prefix("active_atspi\t")
@@ -1108,8 +1206,11 @@ pub fn parse_active_confirmation(output: &str) -> Option<String> {
 
 fn focus_via_atspi(app: &str) -> Result<String, String> {
     let outcome = run_cli_strs("python3", &["-c", FOCUS_PY, app], CLI_TIMEOUT)?;
+    if let Some(confirm) = parse_already_active_confirmation(&outcome.stdout) {
+        return Ok(format!("Window already active: {}", confirm));
+    }
     if let Some(confirm) = parse_focus_confirmation(&outcome.stdout) {
-        return Ok(confirm);
+        return Ok(format!("Focused window via AT-SPI2: {}", confirm));
     }
     let detail = outcome.combined();
     if detail.is_empty() {
@@ -1311,9 +1412,11 @@ pub fn gui_focus(app: &str) -> Result<String, String> {
 
     let mut errors = Vec::new();
     match focus_via_atspi(&target) {
-        Ok(confirm) => {
-            mark_input_action();
-            return Ok(format!("Focused window via AT-SPI2: {}", confirm));
+        Ok(message) => {
+            if !message.starts_with("Window already active") {
+                mark_input_action();
+            }
+            return Ok(message);
         }
         Err(err) => errors.push(err),
     }
@@ -2072,7 +2175,8 @@ pub fn wayland_calibrated_marker(dx: i32, dy: i32) -> String {
     format!("[wayland-calibrated {:+},{:+}]", dx, dy)
 }
 
-/// A good OCR anchor: plain alphabetic words (no punctuation/digits), 5+ chars.
+/// A good OCR anchor: plain alphabetic text, at least 2 words and >= 10
+/// chars (single generic words cause false matches against background windows).
 pub fn is_simple_wayland_anchor(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.chars().count() < WAYLAND_ANCHOR_MIN_LEN {
@@ -2092,11 +2196,31 @@ pub fn is_simple_wayland_anchor(text: &str) -> bool {
             return false;
         }
     }
-    (1..=6).contains(&words)
+    (WAYLAND_ANCHOR_MIN_WORDS..=8).contains(&words)
+}
+
+/// A short one-word anchor is only accepted when it exactly matches the
+/// foreground window title (>= 8 chars), e.g. "Settings" or "Mushketer".
+pub fn is_window_title_wayland_anchor(text: &str, window_title: Option<&str>) -> bool {
+    let Some(title) = window_title else {
+        return false;
+    };
+    let needle = norm_text(text);
+    let title_norm = norm_text(title);
+    !needle.is_empty()
+        && needle == title_norm
+        && title_norm.chars().count() >= WAYLAND_ANCHOR_TITLE_MIN_LEN
 }
 
 /// Pick up to 3 readable text anchors from the inspected window/client nodes.
 pub fn select_wayland_anchors(nodes: &[GuiNode]) -> Vec<GuiNode> {
+    select_wayland_anchors_with_title(nodes, None)
+}
+
+pub fn select_wayland_anchors_with_title(
+    nodes: &[GuiNode],
+    window_title: Option<&str>,
+) -> Vec<GuiNode> {
     let mut candidates: Vec<(i32, usize, GuiNode)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (idx, node) in nodes.iter().enumerate() {
@@ -2110,7 +2234,8 @@ pub fn select_wayland_anchors(nodes: &[GuiNode]) -> Vec<GuiNode> {
         if node.cx() <= 0 || node.cy() <= 0 {
             continue;
         }
-        if !is_simple_wayland_anchor(&node.name) {
+        let title_anchor = is_window_title_wayland_anchor(&node.name, window_title);
+        if !is_simple_wayland_anchor(&node.name) && !title_anchor {
             continue;
         }
         let normalized = norm_text(&node.name);
@@ -2127,7 +2252,8 @@ pub fn select_wayland_anchors(nodes: &[GuiNode]) -> Vec<GuiNode> {
         };
         let score = role_bonus
             + chars.min(40) * 2
-            + if words >= 2 { 12 } else { 0 };
+            + if words >= WAYLAND_ANCHOR_MIN_WORDS as i32 { 12 } else { 0 }
+            + if title_anchor { 40 } else { 0 };
         candidates.push((score, idx, node.clone()));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -2150,13 +2276,69 @@ fn median_i32(values: &[i32]) -> i32 {
     }
 }
 
+/// Check whether shifting the foreground window and its interactive widgets
+/// by `(dx, dy)` keeps both the window rectangle and all controls on screen.
+pub fn wayland_offset_fits_screen(
+    dx: i32,
+    dy: i32,
+    screen_w: i32,
+    screen_h: i32,
+    window_size: Option<(i32, i32)>,
+    nodes: &[GuiNode],
+) -> bool {
+    if screen_w <= 0 || screen_h <= 0 {
+        return false;
+    }
+    if dx < -WAYLAND_EDGE_MARGIN_PX || dy < -WAYLAND_EDGE_MARGIN_PX {
+        return false;
+    }
+    if let Some((win_w, win_h)) = window_size.filter(|(w, h)| *w > 0 && *h > 0) {
+        let right = dx as i64 + win_w as i64;
+        let bottom = dy as i64 + win_h as i64;
+        if right > screen_w as i64 + WAYLAND_SCREEN_SLACK_PX as i64
+            || bottom > screen_h as i64 + WAYLAND_SCREEN_SLACK_PX as i64
+        {
+            return false;
+        }
+    } else if dx as i64 > screen_w as i64 || dy as i64 > screen_h as i64 {
+        return false;
+    }
+    for node in nodes.iter().filter(|node| is_interactive_role(&node.role)) {
+        if !has_valid_screen_geometry(node) {
+            continue;
+        }
+        let left = node.x as i64 + dx as i64;
+        let top = node.y as i64 + dy as i64;
+        let right = left + node.w as i64;
+        let bottom = top + node.h as i64;
+        if left < -(WAYLAND_EDGE_MARGIN_PX as i64)
+            || top < -(WAYLAND_EDGE_MARGIN_PX as i64)
+            || right > screen_w as i64 + WAYLAND_SCREEN_SLACK_PX as i64
+            || bottom > screen_h as i64 + WAYLAND_SCREEN_SLACK_PX as i64
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Compute `offset = anchor_ocr_xy - anchor_atspi_xy` from anchor pairs.
-/// Out-of-screen deltas are dropped and disagreeing anchors are rejected by
-/// majority cluster; screen coordinates are later `atspi_xy + offset`.
+/// Deltas that push the window/controls off-screen (e.g. `dx = -104`) are
+/// rejected before clustering, so the next valid candidate is used.
 pub fn compute_wayland_anchor_offset(
     pairs: &[((i32, i32), (i32, i32))],
     screen_w: i32,
     screen_h: i32,
+) -> Option<(i32, i32)> {
+    compute_wayland_anchor_offset_for_window(pairs, screen_w, screen_h, None, &[])
+}
+
+pub fn compute_wayland_anchor_offset_for_window(
+    pairs: &[((i32, i32), (i32, i32))],
+    screen_w: i32,
+    screen_h: i32,
+    window_size: Option<(i32, i32)>,
+    nodes: &[GuiNode],
 ) -> Option<(i32, i32)> {
     if screen_w <= 0 || screen_h <= 0 {
         return None;
@@ -2165,16 +2347,12 @@ pub fn compute_wayland_anchor_offset(
     for &((atspi_x, atspi_y), (ocr_x, ocr_y)) in pairs {
         let dx = ocr_x as i64 - atspi_x as i64;
         let dy = ocr_y as i64 - atspi_y as i64;
-        if dx < -(screen_w as i64)
-            || dx > screen_w as i64
-            || dy < -(screen_h as i64)
-            || dy > screen_h as i64
-        {
-            continue;
-        }
         let (Ok(dx), Ok(dy)) = (i32::try_from(dx), i32::try_from(dy)) else {
             continue;
         };
+        if !wayland_offset_fits_screen(dx, dy, screen_w, screen_h, window_size, nodes) {
+            continue;
+        }
         deltas.push((dx, dy));
     }
     if deltas.is_empty() {
@@ -2219,25 +2397,77 @@ pub fn compute_wayland_anchor_offset(
     Some((median_i32(&xs), median_i32(&ys)))
 }
 
+/// Exact full-line OCR match only: a random background word must never anchor
+/// the foreground window offset.
 fn ocr_anchor_center(anchor_norm: &str, lines: &[OcrLine]) -> Option<(i32, i32)> {
     if anchor_norm.is_empty() {
         return None;
     }
-    for line in lines {
-        if norm_text(&line.text) == anchor_norm {
-            return Some((line.cx, line.cy));
-        }
+    lines
+        .iter()
+        .find(|line| norm_text(&line.text) == anchor_norm)
+        .map(|line| (line.cx, line.cy))
+}
+
+#[derive(Debug, Clone)]
+struct WaylandOffsetCacheEntry {
+    app: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    offset: (i32, i32),
+    stored_at: Instant,
+}
+
+fn wayland_offset_cache() -> &'static Mutex<Vec<WaylandOffsetCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<WaylandOffsetCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn wayland_offset_cache_lookup(
+    app: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    now: Instant,
+) -> Option<(i32, i32)> {
+    let ttl = Duration::from_millis(WAYLAND_OFFSET_CACHE_TTL_MS);
+    let mut cache = wayland_offset_cache().lock().ok()?;
+    cache.retain(|entry| now.saturating_duration_since(entry.stored_at) <= ttl);
+    cache
+        .iter()
+        .find(|entry| {
+            entry.app == app && entry.x == x && entry.y == y && entry.w == w && entry.h == h
+        })
+        .map(|entry| entry.offset)
+}
+
+fn wayland_offset_cache_store(
+    app: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    offset: (i32, i32),
+    now: Instant,
+) {
+    if let Ok(mut cache) = wayland_offset_cache().lock() {
+        let ttl = Duration::from_millis(WAYLAND_OFFSET_CACHE_TTL_MS);
+        cache.retain(|entry| {
+            now.saturating_duration_since(entry.stored_at) <= ttl && entry.app != app
+        });
+        cache.push(WaylandOffsetCacheEntry {
+            app: app.to_string(),
+            x,
+            y,
+            w,
+            h,
+            offset,
+            stored_at: now,
+        });
     }
-    let needle = format!(" {} ", anchor_norm);
-    for line in lines {
-        let normalized = norm_text(&line.text);
-        if normalized.len() > anchor_norm.len()
-            && format!(" {} ", normalized).contains(&needle)
-        {
-            return Some((line.cx, line.cy));
-        }
-    }
-    None
 }
 
 fn apply_wayland_offset(nodes: &mut [GuiNode], offset: (i32, i32)) {
@@ -2258,17 +2488,48 @@ fn resolve_wayland_window_offset_with_screen(
     nodes: &[GuiNode],
     screen: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
+    resolve_wayland_window_offset_for_window(nodes, screen, None)
+}
+
+fn resolve_wayland_window_offset_for_window(
+    nodes: &[GuiNode],
+    screen: Option<(i32, i32)>,
+    window: Option<&GuiWindow>,
+) -> Option<(i32, i32)> {
     if !wayland_display_active() {
-        return None;
-    }
-    let anchors = select_wayland_anchors(nodes);
-    if anchors.is_empty() {
         return None;
     }
     let (screen_w, screen_h) = screen
         .or_else(detect_screen_dimensions)
         .unwrap_or((MAX_GUI_COORD as i32, MAX_GUI_COORD as i32));
     if screen_w <= 0 || screen_h <= 0 {
+        return None;
+    }
+    let window_size = window.map(|w| (w.w, w.h));
+    if let Some(w) = window {
+        if let Some(cached) = wayland_offset_cache_lookup(
+            &w.app,
+            w.x,
+            w.y,
+            w.w,
+            w.h,
+            Instant::now(),
+        ) {
+            if wayland_offset_fits_screen(
+                cached.0,
+                cached.1,
+                screen_w,
+                screen_h,
+                window_size,
+                nodes,
+            ) {
+                return Some(cached);
+            }
+        }
+    }
+    let title = window.map(|w| w.title.as_str());
+    let anchors = select_wayland_anchors_with_title(nodes, title);
+    if anchors.is_empty() {
         return None;
     }
     wait_after_input_before_ocr();
@@ -2280,15 +2541,36 @@ fn resolve_wayland_window_offset_with_screen(
             pairs.push(((anchor.cx(), anchor.cy()), ocr_xy));
         }
     }
-    compute_wayland_anchor_offset(&pairs, screen_w, screen_h)
+    let offset = compute_wayland_anchor_offset_for_window(
+        &pairs,
+        screen_w,
+        screen_h,
+        window_size,
+        nodes,
+    )?;
+    if let Some(w) = window {
+        wayland_offset_cache_store(
+            &w.app,
+            w.x,
+            w.y,
+            w.w,
+            w.h,
+            offset,
+            Instant::now(),
+        );
+    }
+    Some(offset)
 }
 
-pub fn gui_inspect_with_max_bytes(
-    app: Option<&str>,
-    query: Option<&str>,
-    max_depth: Option<usize>,
-    max_bytes: Option<usize>,
-) -> Result<String, String> {
+struct InspectSnapshot {
+    nodes: Vec<GuiNode>,
+    screen: Option<(i32, i32)>,
+    display_window: Option<GuiWindow>,
+    wayland_client: bool,
+    calibrated_offset: Option<(i32, i32)>,
+}
+
+fn inspect_snapshot(app: Option<&str>, max_depth: Option<usize>) -> Result<InspectSnapshot, String> {
     ensure_display_env();
     let depth = max_depth.unwrap_or(INSPECT_DEFAULT_DEPTH).clamp(1, 32);
     let target = app.unwrap_or("").trim();
@@ -2322,7 +2604,9 @@ pub fn gui_inspect_with_max_bytes(
     let mut display_window = flagged_window;
     let mut calibrated_offset = None;
     if wayland_client {
-        if let Some(offset) = resolve_wayland_window_offset_with_screen(&nodes, screen) {
+        if let Some(offset) =
+            resolve_wayland_window_offset_for_window(&nodes, screen, display_window.as_ref())
+        {
             apply_wayland_offset(&mut nodes, offset);
             if let Some(window) = display_window.as_mut() {
                 window.x = window.x.saturating_add(offset.0);
@@ -2331,14 +2615,30 @@ pub fn gui_inspect_with_max_bytes(
             calibrated_offset = Some(offset);
         }
     }
-    let limit = clamp_inspect_max_bytes(max_bytes);
-    Ok(format_inspect_nodes_calibrated(
-        &nodes,
-        query,
-        limit,
-        display_window.as_ref(),
+    Ok(InspectSnapshot {
+        nodes,
+        screen,
+        display_window,
         wayland_client,
         calibrated_offset,
+    })
+}
+
+pub fn gui_inspect_with_max_bytes(
+    app: Option<&str>,
+    query: Option<&str>,
+    max_depth: Option<usize>,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
+    let snapshot = inspect_snapshot(app, max_depth)?;
+    let limit = clamp_inspect_max_bytes(max_bytes);
+    Ok(format_inspect_nodes_calibrated(
+        &snapshot.nodes,
+        query,
+        limit,
+        snapshot.display_window.as_ref(),
+        snapshot.wayland_client,
+        snapshot.calibrated_offset,
     ))
 }
 
@@ -3174,6 +3474,467 @@ fn xdotool_mousemove_and_click(x: i32, y: i32, button: &str) -> Result<(), Strin
     }
 }
 
+const SEMANTIC_CLICK_PY: &str = r#"
+import sys
+
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception as exc:
+    sys.stderr.write(str(exc))
+    sys.exit(2)
+
+mode = (sys.argv[1] if len(sys.argv) > 1 else 'target').strip().lower()
+app_filter = (sys.argv[2] if len(sys.argv) > 2 else '').strip().lower()
+target = (sys.argv[3] if len(sys.argv) > 3 else '').strip()
+try:
+    px = int(sys.argv[3]) if mode == 'near' and len(sys.argv) > 3 else 0
+    py = int(sys.argv[4]) if mode == 'near' and len(sys.argv) > 4 else 0
+except Exception:
+    px = py = 0
+near_tolerance = 36
+max_nodes = 800
+INTERACTIVE = set([
+    'push button', 'toggle button', 'check box', 'radio button', 'menu item',
+    'page tab', 'link', 'entry', 'text', 'password text', 'combo box',
+    'check menu item', 'radio menu item', 'slider', 'spin button',
+    'list item', 'tree item', 'tab', 'scroll bar', 'table cell'
+])
+MODAL_WINDOW_ROLES = set(['dialog', 'alert', 'file chooser'])
+GENERIC_NAMES = set([
+    '', 'button', 'push button', 'toggle button', 'check box', 'checkbox',
+    'radio button', 'menu item', 'page tab', 'tab', 'link', 'entry', 'text',
+    'unknown', 'unnamed', 'null', 'none', 'widget'
+])
+
+def clean(value):
+    if value is None:
+        return ''
+    return ' '.join(str(value).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
+
+def normalize_role(value):
+    return clean(value).lower().replace('-', ' ').replace('_', ' ')
+
+def has_state(node, state_name):
+    try:
+        ss = node.get_state_set()
+        st = getattr(Atspi.StateType, state_name, None)
+        if st is None:
+            return False
+        return bool(ss.contains(st))
+    except Exception:
+        return False
+
+def is_window(node):
+    try:
+        return normalize_role(node.get_role_name()) in (
+            'frame', 'dialog', 'window', 'alert', 'file chooser'
+        )
+    except Exception:
+        return False
+
+def collect_windows(app):
+    out = []
+    seen = set()
+    try:
+        count = app.get_child_count()
+    except Exception:
+        count = 0
+    for i in range(min(count, 120)):
+        try:
+            child = app.get_child_at_index(i)
+        except Exception:
+            child = None
+        if child is None:
+            continue
+        if is_window(child):
+            sig = (normalize_role(child.get_role_name()), clean(child.get_name()))
+            if sig not in seen:
+                seen.add(sig)
+                out.append(child)
+            try:
+                subcount = child.get_child_count()
+            except Exception:
+                subcount = 0
+            for j in range(min(subcount, 120)):
+                try:
+                    sub = child.get_child_at_index(j)
+                except Exception:
+                    sub = None
+                if sub is None or not is_window(sub):
+                    continue
+                ssig = (normalize_role(sub.get_role_name()), clean(sub.get_name()))
+                if ssig not in seen:
+                    seen.add(ssig)
+                    out.append(sub)
+    return out
+
+def is_generic_name(role_norm, name):
+    n = clean(name).lower()
+    if not n:
+        return True
+    if n == role_norm or n == role_norm.replace(' ', '') or n == role_norm.replace(' ', '-'):
+        return True
+    return n in GENERIC_NAMES
+
+def gather_label_text(node, depth=1, budget=None):
+    if node is None or depth > 2:
+        return ''
+    if budget is None:
+        budget = [8]
+    parts = []
+    try:
+        count = node.get_child_count()
+    except Exception:
+        count = 0
+    for i in range(min(count, 80)):
+        if budget[0] <= 0:
+            break
+        try:
+            child = node.get_child_at_index(i)
+        except Exception:
+            child = None
+        if child is None:
+            continue
+        budget[0] -= 1
+        try:
+            c_role = normalize_role(child.get_role_name())
+        except Exception:
+            c_role = ''
+        try:
+            c_name = clean(child.get_name())
+        except Exception:
+            c_name = ''
+        if c_role in ('label', 'static') and c_name and c_name not in parts:
+            parts.append(c_name)
+        if depth < 2:
+            nested = gather_label_text(child, depth + 1, budget)
+            if nested and nested not in parts:
+                parts.append(nested)
+    return clean(' '.join(parts))
+
+def get_extents(node):
+    try:
+        ext = node.get_extents(Atspi.CoordType.SCREEN)
+        return int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+    except Exception:
+        return 0, 0, 0, 0
+
+def walk_interactive(win):
+    out = []
+    stack = [(win, 0)]
+    visited = 0
+    while stack and visited < max_nodes:
+        node, depth = stack.pop()
+        if node is None or depth > 8:
+            continue
+        visited += 1
+        role_norm = normalize_role(node.get_role_name() if hasattr(node, 'get_role_name') else '')
+        try:
+            name = clean(node.get_name())
+        except Exception:
+            name = ''
+        if role_norm in INTERACTIVE:
+            if is_generic_name(role_norm, name):
+                lifted = gather_label_text(node, 1)
+                if lifted:
+                    name = lifted[:300]
+            x, y, w, h = get_extents(node)
+            out.append((node, role_norm, name, x, y, w, h))
+        try:
+            count = node.get_child_count()
+        except Exception:
+            count = 0
+        for i in range(min(count, 120) - 1, -1, -1):
+            try:
+                child = node.get_child_at_index(i)
+            except Exception:
+                child = None
+            if child is not None:
+                stack.append((child, depth + 1))
+    return out
+
+def action_iface(node):
+    for attr in ('get_action_iface', 'get_action', 'queryAction'):
+        fn = getattr(node, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            act = fn()
+        except Exception:
+            act = None
+        if act is not None:
+            return act
+    return None
+
+def perform_action(node):
+    act = action_iface(node)
+    if act is None:
+        return None
+    try:
+        count = int(act.get_n_actions())
+    except Exception:
+        count = 0
+    if count <= 0:
+        return None
+    names = []
+    for i in range(count):
+        try:
+            names.append(clean(act.get_action_name(i)).lower())
+        except Exception:
+            names.append('')
+    order = []
+    for preferred in ('click', 'press', 'activate'):
+        for i, name in enumerate(names):
+            if i not in order and (name == preferred or preferred in name):
+                order.append(i)
+    for i in range(count):
+        if i not in order:
+            order.append(i)
+    for idx in order:
+        try:
+            result = act.do_action(idx)
+        except Exception:
+            continue
+        if result is True:
+            return idx, (names[idx] if idx < len(names) and names[idx] else str(idx))
+    return None
+
+desktop = Atspi.get_desktop(0)
+if desktop is None:
+    print("semantic_no_match")
+    sys.exit(11)
+
+candidates = []
+window_order = 0
+for ai in range(desktop.get_child_count()):
+    try:
+        app = desktop.get_child_at_index(ai)
+    except Exception:
+        continue
+    if app is None:
+        continue
+    aname = clean(app.get_name())
+    wins = collect_windows(app)
+    if not wins:
+        continue
+    if app_filter:
+        app_ok = app_filter in aname.lower() or any(
+            app_filter in clean(w.get_name()).lower() for w in wins
+        )
+        if not app_ok:
+            continue
+    ordered = []
+    for win in wins:
+        role = normalize_role(win.get_role_name())
+        modal = role in MODAL_WINDOW_ROLES and (
+            has_state(win, 'ACTIVE') or has_state(win, 'SHOWING') or has_state(win, 'VISIBLE')
+        )
+        active = has_state(win, 'ACTIVE') or has_state(win, 'FOCUSED')
+        ordered.append((0 if modal else 1, 0 if active else 1, win))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    for _, _, win in ordered:
+        node_idx = 0
+        for node, role_norm, name, x, y, w, h in walk_interactive(win):
+            node_idx += 1
+            if mode == 'target':
+                name_l = ' '.join(name.lower().split())
+                target_l = ' '.join(target.lower().split())
+                if not target_l or target_l not in name_l:
+                    continue
+                if name_l == target_l:
+                    match_score = 0
+                elif name_l.startswith(target_l):
+                    match_score = 1
+                else:
+                    match_score = 2
+                candidates.append((window_order, match_score, len(name_l), node_idx, node, role_norm, name))
+            else:
+                if w <= 0 or h <= 0:
+                    continue
+                dx = 0
+                if px < x:
+                    dx = x - px
+                elif px > x + w:
+                    dx = px - (x + w)
+                dy = 0
+                if py < y:
+                    dy = y - py
+                elif py > y + h:
+                    dy = py - (y + h)
+                dist2 = dx * dx + dy * dy
+                if dist2 <= near_tolerance * near_tolerance:
+                    candidates.append((window_order, dist2, 0, node_idx, node, role_norm, name))
+        window_order += 1
+
+if not candidates:
+    print("semantic_no_match")
+    sys.exit(11)
+candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+for cand in candidates:
+    node, role_norm, name = cand[4], cand[5], cand[6]
+    result = perform_action(node)
+    if result is not None:
+        idx, action_name = result
+        print("semantic_clicked\t%s\t%s\t%d\t%s" % (role_norm, name, idx, action_name))
+        sys.exit(0)
+    if mode == 'target':
+        print("semantic_no_action\t%s\t%s" % (role_norm, name))
+        sys.exit(10)
+print("semantic_no_action\t%s\t%s" % (candidates[0][5], candidates[0][6]))
+sys.exit(10)
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticClickOutcome {
+    Clicked {
+        role: String,
+        name: String,
+        action: String,
+    },
+    NoAction {
+        role: String,
+        name: String,
+    },
+    NoMatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticClickPlan {
+    DoAction,
+    ClickAt(i32, i32),
+    Unresolvable,
+}
+
+/// Validate a semantic `gui_click { target }` label.
+pub fn validate_click_target(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Missing field: target".to_string());
+    }
+    if trimmed.len() > 256 {
+        return Err("Invalid field: target (too long)".to_string());
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err("Invalid field: target (control characters)".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn parse_semantic_click_output(output: &str) -> SemanticClickOutcome {
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("semantic_clicked\t") {
+            let cols: Vec<&str> = rest.split('\t').collect();
+            if cols.len() >= 3 {
+                return SemanticClickOutcome::Clicked {
+                    role: cols[0].trim().to_string(),
+                    name: cols[1].trim().to_string(),
+                    action: cols.get(3).map(|v| v.trim().to_string()).unwrap_or_default(),
+                };
+            }
+        }
+        if let Some(rest) = line.strip_prefix("semantic_no_action\t") {
+            let cols: Vec<&str> = rest.split('\t').collect();
+            return SemanticClickOutcome::NoAction {
+                role: cols.first().map(|v| v.trim().to_string()).unwrap_or_default(),
+                name: cols.get(1).map(|v| v.trim().to_string()).unwrap_or_default(),
+            };
+        }
+    }
+    SemanticClickOutcome::NoMatch
+}
+
+/// Pick the interactive node matching `target` (exact name first, then substring).
+pub fn select_semantic_click_node(nodes: &[GuiNode], target: &str) -> Option<GuiNode> {
+    let needle = norm_text(target);
+    if needle.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u8, usize, GuiNode)> = None;
+    for node in nodes {
+        if !is_interactive_role(&node.role) || !has_valid_screen_geometry(node) {
+            continue;
+        }
+        let name = norm_text(&node.name);
+        if name.is_empty() {
+            continue;
+        }
+        let rank = if name == needle {
+            0
+        } else if name.contains(&needle) {
+            1
+        } else if needle.contains(&name) && name.chars().count() >= 3 {
+            2
+        } else {
+            continue;
+        };
+        let candidate = (rank, name.chars().count(), node.clone());
+        if best
+            .as_ref()
+            .map(|current| (candidate.0, candidate.1) < (current.0, current.1))
+            .unwrap_or(true)
+        {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, node)| node)
+}
+
+/// Validated calibrated screen center for a control inside the display bounds.
+pub fn semantic_click_coords(node: &GuiNode, screen_w: i32, screen_h: i32) -> Option<(i32, i32)> {
+    if !is_interactive_role(&node.role) || !has_valid_screen_geometry(node) {
+        return None;
+    }
+    if screen_w <= 0 || screen_h <= 0 {
+        return None;
+    }
+    let (cx, cy) = (node.cx(), node.cy());
+    if cx < 0 || cy < 0 || cx >= screen_w || cy >= screen_h {
+        return None;
+    }
+    if node.x < -WAYLAND_EDGE_MARGIN_PX || node.y < -WAYLAND_EDGE_MARGIN_PX {
+        return None;
+    }
+    Some((cx, cy))
+}
+
+/// Decide semantic click behaviour: a successful doAction always wins over
+/// coordinates; otherwise click the calibrated on-screen center.
+pub fn plan_semantic_click(
+    action_succeeded: bool,
+    node: &GuiNode,
+    screen_w: i32,
+    screen_h: i32,
+) -> SemanticClickPlan {
+    if action_succeeded {
+        return SemanticClickPlan::DoAction;
+    }
+    match semantic_click_coords(node, screen_w, screen_h) {
+        Some((cx, cy)) => SemanticClickPlan::ClickAt(cx, cy),
+        None => SemanticClickPlan::Unresolvable,
+    }
+}
+
+fn run_semantic_click_py(
+    mode: &str,
+    app: Option<&str>,
+    arg3: &str,
+    arg4: Option<&str>,
+) -> Result<String, String> {
+    let app_arg = app.unwrap_or("").trim();
+    let mut args: Vec<&str> = vec!["-c", SEMANTIC_CLICK_PY, mode, app_arg, arg3];
+    if let Some(y) = arg4 {
+        args.push(y);
+    }
+    let outcome = run_cli_strs("python3", &args, CLI_TIMEOUT)?;
+    let text = outcome.stdout.trim().to_string();
+    if text.is_empty() && outcome.code == Some(2) {
+        return Err(format!("AT-SPI2 unavailable: {}", outcome.combined()));
+    }
+    Ok(text)
+}
+
 pub fn gui_click(x: i64, y: i64, button: Option<&str>) -> Result<String, String> {
     gui_click_with_app(x, y, button, None)
 }
@@ -3195,23 +3956,7 @@ where
     }
 }
 
-/// Click at screen coordinates. When `app` is supplied, verify its window is
-/// active first and call `gui_focus` only when inactive (or unverifiable), so
-/// pointer events do not go to an overlapping window or the shell.
-pub fn gui_click_with_app(
-    x: i64,
-    y: i64,
-    button: Option<&str>,
-    app: Option<&str>,
-) -> Result<String, String> {
-    ensure_not_read_only()?;
-    ensure_display_env();
-    let (x, y) = validate_coordinates(x, y)?;
-    let button = normalize_button(button)?;
-    let focus_note = match app.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(target) => ensure_click_target_active(target, focus_verify_active, gui_focus)?,
-        None => None,
-    };
+fn click_pointer_backends(x: i32, y: i32, button: &str) -> Result<String, String> {
     let mut errors: Vec<String> = Vec::new();
     let mut clicked: Option<String> = None;
     if !ydotool_is_legacy() {
@@ -3249,12 +3994,135 @@ pub fn gui_click_with_app(
             Err(err) => errors.push(format!("xdotool: {}", err)),
         }
     }
-    let message = clicked.ok_or_else(|| format!("click failed: {}", errors.join("; ")))?;
+    clicked.ok_or_else(|| format!("click failed: {}", errors.join("; ")))
+}
+
+fn click_semantic_target(
+    target: &str,
+    app: Option<&str>,
+    button: &str,
+) -> Result<String, String> {
+    let output = run_semantic_click_py("target", app, target, None)?;
+    match parse_semantic_click_output(&output) {
+        SemanticClickOutcome::Clicked { name, .. } => {
+            mark_input_action();
+            Ok(format!(
+                "Clicked semantic target '{}' via AT-SPI2 doAction",
+                name
+            ))
+        }
+        SemanticClickOutcome::NoAction { name, .. } => {
+            let fallback = (|| -> Result<String, String> {
+                let snapshot = inspect_snapshot(app, None)?;
+                let node = select_semantic_click_node(&snapshot.nodes, target)
+                    .ok_or_else(|| format!("AT-SPI2 element '{}' has no on-screen coordinates", name))?;
+                let (screen_w, screen_h) = snapshot
+                    .screen
+                    .or_else(detect_screen_dimensions)
+                    .unwrap_or((MAX_GUI_COORD as i32, MAX_GUI_COORD as i32));
+                match plan_semantic_click(false, &node, screen_w, screen_h) {
+                    SemanticClickPlan::ClickAt(cx, cy) => {
+                        if let Err(uinput_err) = uinput_absolute_click(cx, cy, button) {
+                            let fallback_msg = click_pointer_backends(cx, cy, button)
+                                .map_err(|err| format!("{}; {}", uinput_err, err))?;
+                            mark_input_action();
+                            return Ok(format!(
+                                "Clicked semantic target '{}' at ({}, {}) via coordinate fallback ({})",
+                                node.name, cx, cy, fallback_msg
+                            ));
+                        }
+                        mark_input_action();
+                        Ok(format!(
+                            "Clicked semantic target '{}' at ({}, {}) via uinput absolute (AT-SPI2 Action unavailable)",
+                            node.name, cx, cy
+                        ))
+                    }
+                    SemanticClickPlan::DoAction => unreachable!(),
+                    SemanticClickPlan::Unresolvable => Err(format!(
+                        "AT-SPI2 element '{}' has no Action and its calibrated coordinates are outside the screen",
+                        node.name
+                    )),
+                }
+            })();
+            fallback.map_err(|err| {
+                format!(
+                    "semantic click target '{}' failed (Action unavailable: {}; {})",
+                    target, name.trim(), err
+                )
+            })
+        }
+        SemanticClickOutcome::NoMatch => Err(format!(
+            "Semantic target '{}' not found in AT-SPI2 tree",
+            target
+        )),
+    }
+}
+
+fn try_semantic_near_edge(app: &str, x: i32, y: i32) -> Option<String> {
+    let output = run_semantic_click_py("near", Some(app), &x.to_string(), Some(&y.to_string()))
+        .ok()?;
+    if let SemanticClickOutcome::Clicked { name, .. } = parse_semantic_click_output(&output) {
+        mark_input_action();
+        Some(format!(
+            "Clicked semantic target '{}' via AT-SPI2 doAction (near edge ({}, {}))",
+            name, x, y
+        ))
+    } else {
+        None
+    }
+}
+
+/// Unified click entry point: semantic `target` (works without coordinates via
+/// AT-SPI2 doAction, falling back to calibrated uinput center) or `(x, y)`
+/// coordinate click (edge coordinates with `app` try doAction first).
+pub fn gui_click_semantic(
+    x: Option<i64>,
+    y: Option<i64>,
+    target: Option<&str>,
+    app: Option<&str>,
+    button: Option<&str>,
+) -> Result<String, String> {
+    ensure_not_read_only()?;
+    ensure_display_env();
+    let button = normalize_button(button)?;
+    let app_target = app.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(raw_target) = target.map(str::trim).filter(|value| !value.is_empty()) {
+        let target = validate_click_target(raw_target)?;
+        return click_semantic_target(&target, app_target, button);
+    }
+    let (x, y) = match (x, y) {
+        (Some(x), Some(y)) => validate_coordinates(x, y)?,
+        _ => return Err("Missing field: x or target".to_string()),
+    };
+    if let Some(app_name) = app_target {
+        if x < SEMANTIC_EDGE_MARGIN_PX || y < SEMANTIC_EDGE_MARGIN_PX {
+            if let Some(message) = try_semantic_near_edge(app_name, x, y) {
+                return Ok(message);
+            }
+        }
+    }
+    let focus_note = match app_target {
+        Some(target) => ensure_click_target_active(target, focus_verify_active, gui_focus)?,
+        None => None,
+    };
+    let message = click_pointer_backends(x, y, button)?;
     mark_input_action();
     Ok(match focus_note {
         Some(note) => format!("{}; {}", note, message),
         None => message,
     })
+}
+
+/// Click at screen coordinates. When `app` is supplied, verify its window is
+/// active first and call `gui_focus` only when inactive (or unverifiable), so
+/// pointer events do not go to an overlapping window or the shell.
+pub fn gui_click_with_app(
+    x: i64,
+    y: i64,
+    button: Option<&str>,
+    app: Option<&str>,
+) -> Result<String, String> {
+    gui_click_semantic(Some(x), Some(y), None, app, button)
 }
 
 const UINPUT_KEY_PY: &str = r#"
@@ -4214,7 +5082,7 @@ pub fn gui_category_signatures() -> String {
         "- gui_focus { app: String } -> activate window matching app name/title substring (case-insensitive) via AT-SPI2 (window + first focusable child, STATE_ACTIVE check in 80ms), GNOME Shell Eval, wmctrl -a, xdotool windowactivate, or native GNOME overview fallback on Wayland (Super -> type app -> Enter, AT-SPI2 active check).",
         "- gui_inspect { app?: String, query?: String, max_depth?: Int, max_bytes?: Int } -> AT-SPI2 tree of active/named window (depth 8, <=800 nodes, modal dialog/alert/file-chooser first, child label text lifted into buttons): role/name/states/center/rect, hidden/invalid-geometry nodes skipped; Wayland (0,0) client coords auto-calibrated to screen via OCR text anchors [wayland-calibrated +dx,+dy]; query ranks via BM25 top-20; output default <=3000B, max_bytes up to 8000.",
         "- gui_ocr { query?: String, lang?: String } -> screenshot -> tesseract TSV original + high-contrast channel/autocontrast 2x pass merged by unique line (default lang \"rus+eng\", conf >= 25), words grouped into lines with center coords; query ranks via BM25 (empty or \"list all\"/\"*\" returns all lines); waits 150ms after input; never puts images in context (<=3000B).",
-        "- gui_click { x: Int, y: Int, button?: \"left\"|\"right\"|\"middle\"|\"double\", app?: String } -> optionally verify app window active (gui_focus only when inactive), then move cursor + click via ydotool/uinput absolute/xdotool (0..=16384).",
+        "- gui_click { x?: Int, y?: Int, target?: Str, app?: Str, button?: Str } -> semantic AT-SPI2 doAction click by target name (works without coordinates, modal dialog/alert priority, child-label lifting, uinput calibrated-center fallback when no Action) or coordinate click via ydotool/uinput absolute/xdotool (0..=16384); edge x/y<12 with app tries AT-SPI2 doAction first.",
         "- gui_type { text: String, enter?: Bool } -> type text via /dev/uinput (ASCII; non-ASCII via non-blocking wl-copy/xclip/xsel + Ctrl+V), fallback ydotool/xdotool; enter: true presses Enter.",
         "- gui_key { combo: String, force?: Bool } -> key combo via /dev/uinput (fallback ydotool/xdotool): Enter, Escape, Tab, Ctrl+L, Ctrl+C, Ctrl+V, Alt+Tab, Super; blocks Ctrl+Alt+Del, Ctrl+Alt+F1..F12, and Alt+F4 unless force: true.",
         "Read-only mode (--read-only / ZTMCP_READ_ONLY=1) allows only gui_windows, gui_inspect, gui_ocr.",
@@ -4313,6 +5181,7 @@ mod tests {
             let expected = "PermissionDenied: ztmcp is running in read-only mode";
             for cmd in [
                 r#"gui_click { x: 10, y: 20, button: "left" }"#,
+                r#"gui_click { target: "Close", app: "gedit" }"#,
                 r#"gui_type { text: "hello" }"#,
                 r#"gui_key { combo: "Enter" }"#,
                 r#"gui_focus { app: "gedit" }"#,
@@ -5151,6 +6020,243 @@ push button\tVisible\t100\t200\t80\t30\t\n";
         .expect("unverifiable window focused");
         assert!(fallback_focus);
         assert!(note.unwrap().contains("Focused via wmctrl"));
+    }
+
+    #[test]
+    fn semantic_gui_click_validates_parses_and_prefers_do_action() {
+        assert_eq!(
+            validate_click_target("  Закрыть без сохранения  ").unwrap(),
+            "Закрыть без сохранения"
+        );
+        assert!(validate_click_target("   ").unwrap_err().contains("Missing field: target"));
+        assert!(validate_click_target("bad\nname").unwrap_err().contains("Invalid field"));
+        assert!(validate_click_target(&"x".repeat(257)).unwrap_err().contains("too long"));
+
+        match parse_semantic_click_output(
+            "noise\nsemantic_clicked\tpush button\tЗакрыть без сохранения\t0\tclick\n",
+        ) {
+            SemanticClickOutcome::Clicked { role, name, action } => {
+                assert_eq!(role, "push button");
+                assert_eq!(name, "Закрыть без сохранения");
+                assert_eq!(action, "click");
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        assert_eq!(
+            parse_semantic_click_output("semantic_no_action\tlink\tOpen docs\n"),
+            SemanticClickOutcome::NoAction {
+                role: "link".to_string(),
+                name: "Open docs".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_semantic_click_output("nothing matched"),
+            SemanticClickOutcome::NoMatch
+        );
+
+        let button = GuiNode {
+            role: "push button".to_string(),
+            name: "Закрыть без сохранения".to_string(),
+            x: 100,
+            y: 200,
+            w: 220,
+            h: 32,
+            focused: false,
+            checked: false,
+            editable: false,
+            depth: 2,
+        };
+        let label = GuiNode {
+            role: "label".to_string(),
+            name: "Закрыть без сохранения".to_string(),
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            ..button.clone()
+        };
+        let selected = select_semantic_click_node(&[label, button.clone()], "закрыть без сохранения")
+            .expect("interactive node selected");
+        assert_eq!(selected.role, "push button");
+        assert_eq!(selected.cx(), 210);
+        assert_eq!(selected.cy(), 216);
+
+        // doAction always wins over calibrated coordinates when it succeeded.
+        assert_eq!(
+            plan_semantic_click(true, &button, 1290, 1037),
+            SemanticClickPlan::DoAction
+        );
+        // Without Atspi.Action (e.g. web link/canvas) fall back to center coords.
+        assert_eq!(
+            plan_semantic_click(false, &button, 1290, 1037),
+            SemanticClickPlan::ClickAt(210, 216)
+        );
+        let offscreen = GuiNode {
+            x: 1250,
+            y: 200,
+            ..button.clone()
+        };
+        assert_eq!(
+            plan_semantic_click(false, &offscreen, 1290, 1037),
+            SemanticClickPlan::Unresolvable
+        );
+        assert_eq!(
+            semantic_click_coords(&offscreen, 1290, 1037),
+            None
+        );
+
+        assert!(SEMANTIC_CLICK_PY.contains("get_action_iface"));
+        assert!(SEMANTIC_CLICK_PY.contains("do_action(idx)"));
+        assert!(SEMANTIC_CLICK_PY.contains("('click', 'press', 'activate')"));
+        assert!(SEMANTIC_CLICK_PY.contains("MODAL_WINDOW_ROLES"));
+        assert!(SEMANTIC_CLICK_PY.contains("gather_label_text"));
+        assert!(gui_category_signatures().contains(
+            "gui_click { x?: Int, y?: Int, target?: Str, app?: Str, button?: Str }"
+        ));
+
+        let workers = crate::worker::TaskManager::default();
+        let missing = crate::tools::execute_command(r#"gui_click { app: "gedit" }"#, &workers)
+            .expect_err("missing x/y and target must fail");
+        assert!(missing.contains("Missing field: x or target"), "{missing}");
+    }
+
+    #[test]
+    fn wayland_anchors_reject_single_words_and_negative_window_offsets() {
+        assert!(!is_simple_wayland_anchor("Settings"));
+        assert!(!is_simple_wayland_anchor("Dashboard"));
+        assert!(!is_simple_wayland_anchor("Close"));
+        assert!(is_simple_wayland_anchor("Save changes"));
+        assert!(is_simple_wayland_anchor("Close without saving"));
+        assert!(is_window_title_wayland_anchor("Settings", Some("Settings")));
+        assert!(!is_window_title_wayland_anchor("Setting", Some("Settings")));
+        assert!(!is_window_title_wayland_anchor(
+            "Settings",
+            Some("Settings Preferences")
+        ));
+
+        let make = |role: &str, name: &str, x: i32, y: i32, w: i32, h: i32| GuiNode {
+            role: role.to_string(),
+            name: name.to_string(),
+            x,
+            y,
+            w,
+            h,
+            focused: false,
+            checked: false,
+            editable: false,
+            depth: 1,
+        };
+        let nodes = vec![
+            make("label", "Settings", 10, 10, 80, 20),
+            make("label", "Close", 10, 40, 50, 20),
+            make("label", "Save changes", 10, 70, 120, 20),
+            make("push button", "Закрыть без сохранения", 100, 200, 220, 32),
+        ];
+        let anchors = select_wayland_anchors(&nodes);
+        assert_eq!(anchors.len(), 2, "{anchors:?}");
+        assert!(anchors.iter().all(|n| n.name.split_whitespace().count() >= 2));
+        let titled = select_wayland_anchors_with_title(&nodes, Some("Settings"));
+        assert_eq!(titled.len(), 3, "{titled:?}");
+        assert!(titled.iter().any(|n| n.name == "Settings"));
+
+        let ocr = vec![
+            OcrLine {
+                line_no: 1,
+                text: "Settings background noise".to_string(),
+                x: 0,
+                y: 0,
+                w: 300,
+                h: 20,
+                cx: 100,
+                cy: 10,
+            },
+        ];
+        assert_eq!(ocr_anchor_center("settings", &ocr), None);
+        let exact = OcrLine {
+            text: "Settings".to_string(),
+            cx: 140,
+            cy: 15,
+            ..ocr[0].clone()
+        };
+        assert_eq!(ocr_anchor_center("settings", &[exact]), Some((140, 15)));
+
+        // dx = -104 pushed the button rect to (-94, 388, ...): reject it.
+        assert_eq!(
+            compute_wayland_anchor_offset(&[((200, 388), (96, 388))], 1290, 1037),
+            None
+        );
+        let button = make("push button", "Закрыть без сохранения", 120, 388, 202, 45);
+        assert!(!wayland_offset_fits_screen(
+            -104,
+            0,
+            1290,
+            1037,
+            Some((645, 1037)),
+            &[button.clone()]
+        ));
+        let mixed = vec![
+            ((200, 388), (96, 388)),  // bad dx=-104, pushes rect off left edge
+            ((170, 215), (815, 215)), // valid dx=+645
+        ];
+        assert_eq!(
+            compute_wayland_anchor_offset_for_window(
+                &mixed,
+                1290,
+                1037,
+                Some((645, 1037)),
+                &[button]
+            ),
+            Some((645, 0))
+        );
+
+        // RAM cache: 10s TTL, invalidated when window size/position changes.
+        let app = "ztmcp-wayland-cache-test-app";
+        let base = Instant::now();
+        wayland_offset_cache_store(app, 0, 0, 645, 1037, (645, 0), base);
+        assert_eq!(
+            wayland_offset_cache_lookup(app, 0, 0, 645, 1037, base),
+            Some((645, 0))
+        );
+        assert_eq!(
+            wayland_offset_cache_lookup(app, 0, 0, 640, 1037, base),
+            None
+        );
+        assert_eq!(
+            wayland_offset_cache_lookup(
+                app,
+                0,
+                0,
+                645,
+                1037,
+                base + Duration::from_millis(WAYLAND_OFFSET_CACHE_TTL_MS + 1)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn focus_scripts_treat_active_alert_and_dialog_as_already_focused() {
+        for script in [FOCUS_PY, FOCUS_ACTIVE_PY] {
+            assert!(script.contains("def collect_windows"), "{script}");
+            assert!(script.contains("has_state(node, 'ACTIVE') or has_state(node, 'FOCUSED')"));
+            assert!(script.contains("'dialog'"));
+            assert!(script.contains("'alert'"));
+            assert!(script.contains("'file chooser'"));
+            assert!(script.contains("get_child_at_index"), "{script}");
+        }
+        assert!(FOCUS_PY.contains("already_active_atspi"));
+        assert!(FOCUS_PY.contains("sys.exit(0)"));
+        assert_eq!(
+            parse_already_active_confirmation(
+                "noise\nalready_active_atspi\tgedit\tSave changes\n"
+            )
+            .as_deref(),
+            Some("gedit\tSave changes")
+        );
+        assert_eq!(
+            parse_active_confirmation("active_atspi\tgedit\tSave changes\n").as_deref(),
+            Some("gedit\tSave changes")
+        );
     }
 
     #[test]

@@ -240,19 +240,38 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
             crate::gui::gui_ocr(query.as_deref(), lang.as_deref())?
         }
         "gui_click" => {
-            let x_raw = extract_field(args_str, "x").ok_or("Missing field: x")?;
-            let y_raw = extract_field(args_str, "y").ok_or("Missing field: y")?;
-            let x = x_raw
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| format!("Invalid field: x ({})", x_raw))?;
-            let y = y_raw
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| format!("Invalid field: y ({})", y_raw))?;
+            let target = extract_string_field(args_str, "target");
+            let x_raw = extract_field(args_str, "x");
+            let y_raw = extract_field(args_str, "y");
+            let parse_coord = |raw: &Option<String>, key: &str| -> Result<Option<i64>, String> {
+                match raw {
+                    Some(value) => value
+                        .trim()
+                        .parse::<i64>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid field: {} ({})", key, value)),
+                    None => Ok(None),
+                }
+            };
+            let x = parse_coord(&x_raw, "x")?;
+            let y = parse_coord(&y_raw, "y")?;
+            if target.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && (x.is_none() || y.is_none())
+            {
+                return Err("Missing field: x or target".to_string());
+            }
+            if target.as_deref().map(str::trim).unwrap_or("").is_empty() && x.is_some() != y.is_some() {
+                return Err("Missing field: y".to_string());
+            }
             let button = extract_string_field(args_str, "button");
             let app = extract_string_field(args_str, "app");
-            crate::gui::gui_click_with_app(x, y, button.as_deref(), app.as_deref())?
+            crate::gui::gui_click_semantic(
+                x,
+                y,
+                target.as_deref(),
+                app.as_deref(),
+                button.as_deref(),
+            )?
         }
         "gui_focus" => {
             let app = extract_string_field(args_str, "app").ok_or("Missing field: app")?;
