@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org)](https://doi.org) [![License: MIT](https://shields.io)](LICENSE) [![Defensive Disclosure](https://shields.io)](SPEC.md#5-defensive-disclosure-zero-text-execution--inference-state-rollback-variants)
 
-> **Status: v0.4.0 GUI MVP (`[GUI]` Context Firewall: lazy `load_cat { cat: "gui" }`, AT-SPI2 `gui_windows` / `gui_inspect` with BM25 filtering, local Tesseract `gui_ocr` with word/line coordinates and no screenshots in context, `ydotool`/`xdotool` `gui_click` / `gui_type` / `gui_key` with destructive-combo blocking, read-only guard and `<untrusted_gui_content>` sanitization, on top of v0.3.9 thread-safe concurrent `--mcp-server` `tools/call` dispatch) — Rust, MIT**
+> **Status: v0.4.0 — Zero-Image Linux Desktop GUI Control (`load_cat { cat: "gui" }`, 9 tools: `gui_windows`, `gui_focus`, `gui_inspect`, `gui_ocr`, `gui_click`, `gui_type`, `gui_key`, `gui_clipboard`, `gui_scroll`; semantic AT-SPI2 `doAction` clicks, native `/dev/uinput`, `/dev/shm` OCR without images entering context, Wayland OCR auto-calibration, `<untrusted_gui_content>` and `--read-only` protection) on top of Zero-Text State Rollback and thread-safe concurrent `--mcp-server` `tools/call` dispatch — Rust, MIT**
 >
 > A single-binary runtime that sits between a local LLM and its tools. It exposes one compact MCP tool, keeps the model's working set relevant and bounded, and — on engines that expose token-level state — rolls back KV and recurrent state instead of re-prefilling the prompt.
 
@@ -101,6 +101,15 @@ The design goal is **graceful degradation**: pure-Rust BM25 works without model 
 - Verified live on **Strata Engine**: exact `RESUME=51` rollback across 36 Gated DeltaNet layers and the `q4_0` KV cache.
 
 The bridge is intentionally capability-based: engines with checkpoint/restore get native rollback; engines with only prefix caching can use prefix replay; plain OpenAI-compatible endpoints fall back to full prefill or the non-zero-text path. The reference Python `ctypes` adapter for Strata Engine lives in [`adapters/strata/`](adapters/strata/).
+
+### 5. Zero-Image Linux Desktop GUI Control (`v0.4.0`)
+
+- Lazy category `load_cat { cat: "gui" }` exposes nine tools: `gui_windows`, `gui_focus`, `gui_inspect`, `gui_ocr`, `gui_click`, `gui_type`, `gui_key`, `gui_clipboard`, `gui_scroll`.
+- `gui_windows` / `gui_focus` / `gui_inspect` use the AT-SPI2 accessibility tree (with `wmctrl`/`gdbus` fallbacks), prioritize modal `dialog`/`alert`/`file-chooser` windows, BM25-filter the extracted tree, and automatically calibrate Wayland client-coordinate offsets from OCR text anchors (`[wayland-calibrated +dx,+dy]`).
+- `gui_click` supports coordinate-free semantic clicks via `AT-SPI2 Atspi.Action.do_action("click")` (`gui_click { target, app }`, immune to Wayland offsets and window overlap) as well as coordinate clicks through native `/dev/uinput` (`EV_ABS` + `INPUT_PROP_DIRECT`) with automatic window activation.
+- `gui_ocr` captures temporary screenshots in `/dev/shm` with RAII cleanup (images never enter the LLM context) and runs multi-pass Tesseract (`rus+eng`, including a max-contrast `2x` pass for colored buttons), filtering out-of-bounds artifacts.
+- `gui_type`, `gui_key`, `gui_clipboard` and `gui_scroll` provide native `/dev/uinput` keyboard input and shortcuts, non-blocking `wl-copy` + `Ctrl+V` for UTF-8/Cyrillic text, bounded clipboard reads, and `REL_WHEEL` scrolling.
+- All extracted window, accessibility, OCR and clipboard text is sanitized and wrapped in `<untrusted_gui_content>`. Read-only mode (`--read-only` / `ZTMCP_READ_ONLY=1`) blocks mutating GUI actions (`gui_click`, `gui_type`, `gui_key`, `gui_clipboard set`, `gui_scroll`, `gui_focus`), and destructive key combinations (`Ctrl+Alt+Del`, `Ctrl+Alt+F1..F12`, `Alt+F4`) are blocked.
 
 ---
 
@@ -389,6 +398,7 @@ Key modules:
 | [`src/rag/`](src/rag/) | Chunker, BM25, RRF, adaptive dense cascade, BGE-M3 embedder |
 | [`src/fs_rag/`](src/fs_rag/) | Repository outline, cached BM25 index, hybrid code search |
 | [`src/mcp_mux/`](src/mcp_mux/) | Lazy external MCP server multiplexer |
+| [`src/gui/mod.rs`](src/gui/mod.rs) | Zero-Image Linux desktop GUI control (AT-SPI2, `/dev/uinput`, OCR, Wayland calibration) |
 | [`src/zero_text/`](src/zero_text/) | Ring buffer, harness, token validation, C ABI |
 | [`include/ztmcp_zero_text.h`](include/ztmcp_zero_text.h) | Public C ABI |
 | [`adapters/strata/`](adapters/strata/) | Reference Python `ctypes` bridge to Strata Engine (`GEN`/`RESUME`, checkpoint rollback) |
