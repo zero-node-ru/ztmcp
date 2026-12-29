@@ -17,10 +17,29 @@ fn spill_threshold_bytes() -> usize {
     parse_spill_threshold(raw.as_deref())
 }
 
+/// Emergency dead-loop guard for GUI automation. Repeated GUI actions are
+/// legitimate (Tab/arrow navigation, clicking "Next" in installers, polling
+/// OCR/AT-SPI while a page loads), so duplicate blocking is disabled for all
+/// `gui_*` tools. Only 30 identical consecutive `gui_*` calls are stopped.
+const GUI_MAX_IDENTICAL_REPEATS: usize = 30;
+
+fn command_name(normalized: &str) -> &str {
+    normalized
+        .split('{')
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+fn is_gui_command(name: &str) -> bool {
+    name.starts_with("gui_")
+}
+
 pub struct LoopGuard {
     exact_history: HashSet<String>,
     recent_window: VecDeque<String>,
     consecutive_errors: usize,
+    gui_repeat: Option<(String, usize)>,
 }
 
 impl LoopGuard {
@@ -29,11 +48,35 @@ impl LoopGuard {
             exact_history: HashSet::new(),
             recent_window: VecDeque::with_capacity(8),
             consecutive_errors: 0,
+            gui_repeat: None,
         }
     }
 
     pub fn check_and_record(&mut self, cmd: &str) -> Result<(), String> {
         let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+        let name = command_name(&normalized).to_string();
+
+        if is_gui_command(&name) {
+            if self.consecutive_errors >= 3 {
+                self.consecutive_errors = 0;
+                return Err("LoopGuard circuit breaker tripped after 3 consecutive errors; retry with correct syntax.".to_string());
+            }
+            let repeats = match &self.gui_repeat {
+                Some((last, count)) if last == &normalized => *count + 1,
+                _ => 1,
+            };
+            if repeats >= GUI_MAX_IDENTICAL_REPEATS {
+                return Err(format!(
+                    "LoopGuard blocked repeated GUI call ({} identical calls in a row): {}",
+                    GUI_MAX_IDENTICAL_REPEATS, normalized
+                ));
+            }
+            self.gui_repeat = Some((normalized, repeats));
+            return Ok(());
+        }
+        // Any non-GUI action breaks a consecutive GUI run.
+        self.gui_repeat = None;
+
         if self.exact_history.contains(&normalized) {
             return Err(format!("LoopGuard blocked exact duplicate call: {}", normalized));
         }
@@ -225,6 +268,73 @@ mod tests {
         assert!(content.starts_with("<untrusted_web_content source=\"https://example.test/\">"));
         assert!(content.ends_with("</untrusted_web_content>"));
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn gui_repeated_calls_are_free_up_to_emergency_threshold() {
+        for command in [
+            r#"gui_key { combo: "Tab" }"#,
+            r#"gui_key { combo: "BackSpace" }"#,
+            r#"gui_click { x: 10, y: 20 }"#,
+            r#"gui_inspect { app: "gedit" }"#,
+            r#"gui_ocr { query: "list all" }"#,
+            r#"gui_windows {}"#,
+        ] {
+            let mut guard = LoopGuard::new();
+            for i in 1..=20 {
+                assert!(
+                    guard.check_and_record(command).is_ok(),
+                    "{command} repeat {i} should be allowed"
+                );
+            }
+            for i in 21..=29 {
+                assert!(
+                    guard.check_and_record(command).is_ok(),
+                    "{command} repeat {i} should still be allowed"
+                );
+            }
+            let err = guard
+                .check_and_record(command)
+                .expect_err("30th identical GUI call must trip emergency guard");
+            assert!(err.contains("30 identical calls in a row"), "{err}");
+            assert!(guard.check_and_record(r#"gui_key { combo: "Enter" }"#).is_ok());
+        }
+    }
+
+    #[test]
+    fn gui_alternating_actions_and_non_gui_break_reset_repeat_counter() {
+        let mut guard = LoopGuard::new();
+        for _ in 0..20 {
+            assert!(guard.check_and_record(r#"gui_key { combo: "Tab" }"#).is_ok());
+            assert!(guard.check_and_record(r#"gui_click { x: 1, y: 2 }"#).is_ok());
+            assert!(guard.check_and_record(r#"gui_key { combo: "Tab" }"#).is_ok());
+        }
+        // A different action resets the consecutive identical GUI count.
+        for _ in 0..29 {
+            assert!(guard.check_and_record(r#"gui_key { combo: "Down" }"#).is_ok());
+        }
+        assert!(guard.check_and_record("load_cat { cat: \"gui\" }").is_ok());
+        for _ in 0..29 {
+            assert!(guard.check_and_record(r#"gui_key { combo: "Down" }"#).is_ok());
+        }
+        assert!(guard.check_and_record(r#"gui_key { combo: "Down" }"#).is_err());
+    }
+
+    #[test]
+    fn non_gui_exact_duplicate_is_still_blocked() {
+        for command in [
+            r#"read_file { path: "a" }"#,
+            r#"web_fetch { url: "https://example.test", query: "x" }"#,
+            r#"web_search { query: "rust" }"#,
+            r#"code_search { path: ".", query: "guard" }"#,
+        ] {
+            let mut guard = LoopGuard::new();
+            assert!(guard.check_and_record(command).is_ok());
+            let err = guard
+                .check_and_record(command)
+                .expect_err("non-GUI duplicate must stay blocked");
+            assert!(err.contains("exact duplicate"), "{err}");
+        }
     }
 
 }

@@ -224,6 +224,7 @@ fn mcp_cmd_schema_hint() -> String {
         "- web_search { query: String } -> searches the web (Bing RSS by default, or SearXNG via ZTMCP_SEARCH_URL) and returns top URLs + snippets in <untrusted_web_content>",
         "- web_fetch { url: String, query: String, full?: Bool } — 3 unique queries per URL in the 300s cache (4th rejected); query may start with \"list all ...\" (also \"all ...\", \"полный список ...\", \"все ...\") for the wider 14-line / 3200B list budget. full: true writes a wrapped ztmcp_web_*.md to /dev/shm (or .tmcp_tmp) and returns its absolute path + line-numbered heading TOC; repeated full is cached.",
         "- load_cat { cat: \"mcp\" } then mcp_call { server: String, tool: String, args: JsonObj, filter: String }.",
+        "- load_cat { cat: \"gui\" } lazily loads Linux desktop tools (AT-SPI2 windows/inspect/focus, local Tesseract OCR, ydotool/uinput/xdotool click/type/key; output wrapped in <untrusted_gui_content>).",
         "- Environment: ZTMCP_SPILL_BYTES (default 4200, min 1200), ZTMCP_FETCH_PROXY_URL (optional local curl_cffi sidecar, exact host:port allowlist).",
     ]
     .join("\n")

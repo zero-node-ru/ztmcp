@@ -100,7 +100,16 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
     if read_only_enabled()
         && matches!(
             name,
-            "edit_file" | "run_cmd" | "spawn_task" | "pg_dump" | "mcp_call"
+            "edit_file"
+                | "run_cmd"
+                | "spawn_task"
+                | "pg_dump"
+                | "mcp_call"
+                | "gui_click"
+                | "gui_type"
+                | "gui_key"
+                | "gui_focus"
+                | "gui_scroll"
         )
     {
         return Err("PermissionDenied: ztmcp is running in read-only mode".to_string());
@@ -177,8 +186,9 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
                     list
                 )
             }
+            "gui" => crate::gui::gui_category_signatures(),
             cat if cat.starts_with("mcp:") => crate::mcp_mux::describe_mcp_server(&cat[4..])?,
-            other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs, mcp", other),
+            other => format!("Unknown category '{}'. Available: db, web, git, sys, net, fs, mcp, gui", other),
         },
         "code_outline" => {
             let path = extract_field(args_str, "path").unwrap_or_else(|| ".".to_string());
@@ -211,6 +221,99 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         "load_skill" => {
             let skill = extract_field(args_str, "name").unwrap_or_default();
             format!("Skill '{}' loaded: 1) inspect 2) minimal diff 3) verify.", skill)
+        }
+        "gui_windows" => crate::gui::gui_windows()?,
+        "gui_inspect" => {
+            let app = extract_string_field(args_str, "app").filter(|s| !s.trim().is_empty());
+            let query = extract_string_field(args_str, "query").filter(|s| !s.trim().is_empty());
+            let max_depth = extract_usize(args_str, "max_depth");
+            let max_bytes = extract_usize(args_str, "max_bytes");
+            crate::gui::gui_inspect_with_max_bytes(
+                app.as_deref(),
+                query.as_deref(),
+                max_depth,
+                max_bytes,
+            )?
+        }
+        "gui_ocr" => {
+            let query = extract_string_field(args_str, "query").filter(|s| !s.trim().is_empty());
+            let lang = extract_string_field(args_str, "lang");
+            crate::gui::gui_ocr(query.as_deref(), lang.as_deref())?
+        }
+        "gui_click" => {
+            let target = extract_string_field(args_str, "target");
+            let x_raw = extract_field(args_str, "x");
+            let y_raw = extract_field(args_str, "y");
+            let parse_coord = |raw: &Option<String>, key: &str| -> Result<Option<i64>, String> {
+                match raw {
+                    Some(value) => value
+                        .trim()
+                        .parse::<i64>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid field: {} ({})", key, value)),
+                    None => Ok(None),
+                }
+            };
+            let x = parse_coord(&x_raw, "x")?;
+            let y = parse_coord(&y_raw, "y")?;
+            if target.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && (x.is_none() || y.is_none())
+            {
+                return Err("Missing field: x or target".to_string());
+            }
+            if target.as_deref().map(str::trim).unwrap_or("").is_empty() && x.is_some() != y.is_some() {
+                return Err("Missing field: y".to_string());
+            }
+            let button = extract_string_field(args_str, "button");
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_click_semantic(
+                x,
+                y,
+                target.as_deref(),
+                app.as_deref(),
+                button.as_deref(),
+            )?
+        }
+        "gui_focus" => {
+            let app = extract_string_field(args_str, "app").ok_or("Missing field: app")?;
+            crate::gui::gui_focus(&app)?
+        }
+        "gui_type" => {
+            let text = extract_field(args_str, "text").ok_or("Missing field: text")?;
+            let enter = extract_bool_field(args_str, "enter");
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_type_with_app(&text, enter, app.as_deref())?
+        }
+        "gui_key" => {
+            let combo = extract_field(args_str, "combo").ok_or("Missing field: combo")?;
+            let force = extract_bool_field(args_str, "force");
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_key_with_app(&combo, force, app.as_deref())?
+        }
+        "gui_scroll" => {
+            let direction =
+                extract_string_field(args_str, "direction").ok_or("Missing field: direction")?;
+            let parse_opt_i64 = |key: &str| -> Result<Option<i64>, String> {
+                match extract_field(args_str, key) {
+                    Some(value) if !value.trim().is_empty() => value
+                        .trim()
+                        .parse::<i64>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid field: {} ({})", key, value)),
+                    _ => Ok(None),
+                }
+            };
+            let steps = parse_opt_i64("steps")?;
+            let x = parse_opt_i64("x")?;
+            let y = parse_opt_i64("y")?;
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_scroll(&direction, steps, x, y, app.as_deref())?
+        }
+        "gui_clipboard" => {
+            let action =
+                extract_string_field(args_str, "action").ok_or("Missing field: action")?;
+            let text = extract_string_field(args_str, "text");
+            crate::gui::gui_clipboard(&action, text.as_deref())?
         }
         "pg_dump" => {
             let url = extract_field(args_str, "url").ok_or("Missing field: url")?;
@@ -864,6 +967,35 @@ mod tests {
             .status()
             .expect("spawn isolated read-only test child");
         assert!(status.success(), "read-only child test failed");
+    }
+
+    #[test]
+    fn load_cat_gui_lists_all_nine_tools() {
+        let workers = TaskManager::default();
+        let out = execute_command(r#"load_cat { cat: "gui" }"#, &workers)
+            .expect("load_cat gui must be known");
+        assert!(!out.contains("Unknown category"), "{out}");
+        for signature in [
+            "- gui_windows {}",
+            "- gui_focus { app: String }",
+            "- gui_inspect {",
+            "- gui_ocr {",
+            "- gui_click {",
+            "- gui_type {",
+            "- gui_key {",
+            "- gui_scroll {",
+            "- gui_clipboard {",
+        ] {
+            assert!(out.contains(signature), "missing {signature}: {out}");
+        }
+    }
+
+    #[test]
+    fn load_cat_unknown_category_lists_gui_as_available() {
+        let workers = TaskManager::default();
+        let out = execute_command(r#"load_cat { cat: "nope" }"#, &workers).unwrap();
+        assert!(out.contains("Unknown category 'nope'"), "{out}");
+        assert!(out.contains("gui"), "{out}");
     }
 
 }
