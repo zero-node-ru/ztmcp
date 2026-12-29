@@ -109,6 +109,7 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
                 | "gui_type"
                 | "gui_key"
                 | "gui_focus"
+                | "gui_scroll"
         )
     {
         return Err("PermissionDenied: ztmcp is running in read-only mode".to_string());
@@ -280,12 +281,39 @@ pub fn execute_command(raw_cmd: &str, workers: &TaskManager) -> Result<String, S
         "gui_type" => {
             let text = extract_field(args_str, "text").ok_or("Missing field: text")?;
             let enter = extract_bool_field(args_str, "enter");
-            crate::gui::gui_type(&text, enter)?
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_type_with_app(&text, enter, app.as_deref())?
         }
         "gui_key" => {
             let combo = extract_field(args_str, "combo").ok_or("Missing field: combo")?;
             let force = extract_bool_field(args_str, "force");
-            crate::gui::gui_key(&combo, force)?
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_key_with_app(&combo, force, app.as_deref())?
+        }
+        "gui_scroll" => {
+            let direction =
+                extract_string_field(args_str, "direction").ok_or("Missing field: direction")?;
+            let parse_opt_i64 = |key: &str| -> Result<Option<i64>, String> {
+                match extract_field(args_str, key) {
+                    Some(value) if !value.trim().is_empty() => value
+                        .trim()
+                        .parse::<i64>()
+                        .map(Some)
+                        .map_err(|_| format!("Invalid field: {} ({})", key, value)),
+                    _ => Ok(None),
+                }
+            };
+            let steps = parse_opt_i64("steps")?;
+            let x = parse_opt_i64("x")?;
+            let y = parse_opt_i64("y")?;
+            let app = extract_string_field(args_str, "app");
+            crate::gui::gui_scroll(&direction, steps, x, y, app.as_deref())?
+        }
+        "gui_clipboard" => {
+            let action =
+                extract_string_field(args_str, "action").ok_or("Missing field: action")?;
+            let text = extract_string_field(args_str, "text");
+            crate::gui::gui_clipboard(&action, text.as_deref())?
         }
         "pg_dump" => {
             let url = extract_field(args_str, "url").ok_or("Missing field: url")?;
@@ -942,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn load_cat_gui_lists_all_seven_tools() {
+    fn load_cat_gui_lists_all_nine_tools() {
         let workers = TaskManager::default();
         let out = execute_command(r#"load_cat { cat: "gui" }"#, &workers)
             .expect("load_cat gui must be known");
@@ -955,6 +983,8 @@ mod tests {
             "- gui_click {",
             "- gui_type {",
             "- gui_key {",
+            "- gui_scroll {",
+            "- gui_clipboard {",
         ] {
             assert!(out.contains(signature), "missing {signature}: {out}");
         }
